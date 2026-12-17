@@ -6,10 +6,31 @@ from __future__ import annotations
 
 import json
 import os
+from datetime import date, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+
+# Default Account wheel window is 21–60 DTE. Fixtures stay inside that window
+# so a real wheel-policy check does not depend on the calendar day of the run.
+_WHEEL_DTE = 40
+_WHEEL_DTE_ROLL = 50
+
+
+def _expiration_in_wheel_window(dte: int = _WHEEL_DTE) -> str:
+    if dte < 21 or dte > 60:
+        raise ValueError(f"dte {dte} is outside the default wheel window 21–60")
+    return (date.today() + timedelta(days=dte)).isoformat()
+
+
+_EXP = _expiration_in_wheel_window()
+_EXP_ROLL = _expiration_in_wheel_window(_WHEEL_DTE_ROLL)
+
+
+def _put_key(strike: float, expiration: str = _EXP) -> str:
+    token = str(int(strike)) if float(strike).is_integer() else str(strike)
+    return f"{token}-{expiration}-PUT"
 
 
 def _get_app():
@@ -165,9 +186,9 @@ def test_ui_positions_post_persists_and_get_returns(tmp_path):
                 "strategy": "CSP",
                 "contracts": 1,
                 "strike": 450.0,
-                "expiration": "2026-11-20",
+                "expiration": _EXP,
                 "credit_expected": 2.50,
-                "contract_key": "450-2026-11-20-PUT",
+                "contract_key": _put_key(450),
             },
         )
         assert post.status_code == 200
@@ -216,9 +237,9 @@ def test_ui_positions_post_409_when_collateral_exceeds_max_per_trade(tmp_path):
                     "strategy": "CSP",
                     "contracts": 1,
                     "strike": 450.0,
-                    "expiration": "2026-11-20",
+                    "expiration": _EXP,
                     "credit_expected": 2.50,
-                    "contract_key": "450-2026-11-20-PUT",
+                    "contract_key": _put_key(450),
                 },
             )
     assert r.status_code == 409
@@ -258,9 +279,9 @@ def test_ui_positions_post_success_when_within_limits(tmp_path):
                         "strategy": "CSP",
                         "contracts": 1,
                         "strike": 450.0,
-                        "expiration": "2026-11-20",
+                        "expiration": _EXP,
                         "credit_expected": 2.50,
-                        "contract_key": "450-2026-11-20-PUT",
+                        "contract_key": _put_key(450),
                         "decision_ref": {"evaluation_timestamp_utc": "2026-02-17T20:00:00Z", "artifact_source": "LIVE"},
                     },
                 )
@@ -326,9 +347,9 @@ def test_ui_position_decision_with_run_id(tmp_path):
                     "strategy": "CSP",
                     "contracts": 1,
                     "strike": 450.0,
-                    "expiration": "2026-11-20",
+                    "expiration": _EXP,
                     "credit_expected": 2.50,
-                    "contract_key": "450-2026-11-20-PUT",
+                    "contract_key": _put_key(450),
                     "decision_ref": {"run_id": run_id, "evaluation_timestamp_utc": "2026-02-17T21:00:00Z"},
                 },
             )
@@ -405,9 +426,9 @@ def test_ui_position_decision_warning_when_run_mismatch(tmp_path):
                     "strategy": "CSP",
                     "contracts": 1,
                     "strike": 450.0,
-                    "expiration": "2026-11-20",
+                    "expiration": _EXP,
                     "credit_expected": 2.50,
-                    "contract_key": "450-2026-11-20-PUT",
+                    "contract_key": _put_key(450),
                     "decision_ref": {"run_id": pos_run_id},
                 },
             )
@@ -441,7 +462,7 @@ def test_ui_positions_post_409_when_options_missing_contract_identity(tmp_path):
                 "strategy": "CSP",
                 "contracts": 1,
                 "strike": 450.0,
-                "expiration": "2026-11-20",
+                "expiration": _EXP,
                 "credit_expected": 250,
             },
         )
@@ -470,9 +491,9 @@ def test_ui_positions_close_pnl_with_fees(tmp_path):
                 "strategy": "CSP",
                 "contracts": 1,
                 "strike": 450.0,
-                "expiration": "2026-11-20",
+                "expiration": _EXP,
                 "credit_expected": 250,
-                "contract_key": "450-2026-11-20-PUT",
+                "contract_key": _put_key(450),
             },
         )
         assert post.status_code == 200
@@ -529,9 +550,9 @@ def test_ui_positions_close_and_delete_guardrail(tmp_path):
                 "strategy": "CSP",
                 "contracts": 1,
                 "strike": 450.0,
-                "expiration": "2026-11-20",
+                "expiration": _EXP,
                 "credit_expected": 250.0,
-                "contract_key": "450-2026-11-20-PUT",
+                "contract_key": _put_key(450),
             },
         )
         assert post.status_code == 200
@@ -575,9 +596,9 @@ def test_ui_positions_close_csp_per_share_realized_pnl_positive(tmp_path):
                 "strategy": "CSP",
                 "contracts": 1,
                 "strike": 140.0,
-                "expiration": "2026-11-20",
+                "expiration": _EXP,
                 "credit_expected": 9.40,
-                "contract_key": "140-2026-11-20-PUT",
+                "contract_key": _put_key(140),
             },
         )
         assert post.status_code == 200
@@ -623,9 +644,9 @@ def test_ui_portfolio_realized_total_equals_sum_of_closed_positions(tmp_path):
                 "strategy": "CSP",
                 "contracts": 1,
                 "strike": 450.0,
-                "expiration": "2026-11-20",
+                "expiration": _EXP,
                 "credit_expected": 250.0,
-                "contract_key": "450-2026-11-20-PUT",
+                "contract_key": _put_key(450),
             },
         )
         assert p1.status_code == 200
@@ -638,9 +659,9 @@ def test_ui_portfolio_realized_total_equals_sum_of_closed_positions(tmp_path):
                 "strategy": "CSP",
                 "contracts": 1,
                 "strike": 140.0,
-                "expiration": "2026-11-20",
+                "expiration": _EXP,
                 "credit_expected": 9.40,
-                "contract_key": "140-2026-11-20-PUT",
+                "contract_key": _put_key(140),
             },
         )
         assert p2.status_code == 200
@@ -672,9 +693,9 @@ def test_ui_positions_events_appended_on_create_and_close(tmp_path):
                 "strategy": "CSP",
                 "contracts": 1,
                 "strike": 450.0,
-                "expiration": "2026-11-20",
+                "expiration": _EXP,
                 "credit_expected": 250.0,
-                "contract_key": "450-2026-11-20-PUT",
+                "contract_key": _put_key(450),
             },
         )
         assert post.status_code == 200
@@ -717,9 +738,9 @@ def test_ui_positions_roll_creates_linked_position_and_events(tmp_path):
                 "strategy": "CSP",
                 "contracts": 1,
                 "strike": 450.0,
-                "expiration": "2026-11-20",
+                "expiration": _EXP,
                 "credit_expected": 250.0,
-                "contract_key": "450-2026-11-20-PUT",
+                "contract_key": _put_key(450),
             },
         )
         assert post.status_code == 200
@@ -728,9 +749,9 @@ def test_ui_positions_roll_creates_linked_position_and_events(tmp_path):
         roll = client.post(
             f"/api/ui/positions/{pid}/roll",
             json={
-                "contract_key": "460-2026-12-04-PUT",
+                "contract_key": _put_key(460, _EXP_ROLL),
                 "strike": 460.0,
-                "expiration": "2026-12-04",
+                "expiration": _EXP_ROLL,
                 "contracts": 1,
                 "close_debit": 100.0,
                 "open_credit": 200.0,
@@ -794,9 +815,9 @@ def test_ui_portfolio_risk_pass_when_within_limits(tmp_path):
                         "strategy": "CSP",
                         "contracts": 1,
                         "strike": 300.0,
-                        "expiration": "2026-09-25",  # within default wheel DTE 21–60
+                        "expiration": _EXP,
                         "credit_expected": 250.0,
-                        "contract_key": "300-2026-09-25-PUT",
+                        "contract_key": _put_key(300),
                     },
                 )
                 assert post.status_code == 200
@@ -846,9 +867,9 @@ def test_ui_portfolio_risk_fail_when_breach(tmp_path):
                             "strategy": "CSP",
                             "contracts": 2,
                             "strike": 450.0,
-                            "expiration": "2026-09-25",  # within default wheel DTE 21–60
+                            "expiration": _EXP,
                             "credit_expected": 250.0,
-                            "contract_key": "450-2026-09-25-PUT",
+                            "contract_key": _put_key(450),
                         },
                     )
                     assert post.status_code == 200
@@ -906,9 +927,9 @@ def test_ui_portfolio_risk_diagnostics_emits_notification_on_fail(tmp_path):
                                 "strategy": "CSP",
                                 "contracts": 3,
                                 "strike": 150.0,
-                "expiration": "2026-11-20",  # within default wheel DTE 21–60
+                "expiration": _EXP,
                 "credit_expected": 100.0,
-                "contract_key": "150-2026-11-20-PUT",
+                "contract_key": _put_key(150),
                             },
                         )
                         r = client.post("/api/ui/diagnostics/run", params={"checks": "portfolio_risk"})
@@ -946,9 +967,9 @@ def test_ui_marks_refresh_with_mock_fetcher(tmp_path):
                 "strategy": "CSP",
                 "contracts": 1,
                 "strike": 450.0,
-                "expiration": "2026-11-20",
+                "expiration": _EXP,
                 "credit_expected": 250.0,
-                "contract_key": "450-2026-11-20-PUT",
+                "contract_key": _put_key(450),
             },
         )
         assert post.status_code == 200
@@ -985,7 +1006,7 @@ def test_ui_marks_refresh_skips_equity_without_failing(tmp_path):
     positions_dir.mkdir(parents=True, exist_ok=True)
     (positions_dir / "positions.json").write_text(
         '[{"position_id":"pos_1","account_id":"paper","symbol":"AAPL","strategy":"CSP",'
-        '"contracts":1,"strike":150.0,"expiration":"2026-09-25","status":"OPEN",'
+        f'"contracts":1,"strike":150.0,"expiration":"{_EXP}","status":"OPEN",'
         '"opened_at":"2026-01-01T12:00:00Z","credit_expected":100.0}]',
         encoding="utf-8",
     )
@@ -1025,9 +1046,9 @@ def test_ui_portfolio_mtm_returns_totals(tmp_path):
                 "strategy": "CSP",
                 "contracts": 1,
                 "strike": 450.0,
-                "expiration": "2026-11-20",
+                "expiration": _EXP,
                 "credit_expected": 250.0,
-                "contract_key": "450-2026-11-20-PUT",
+                "contract_key": _put_key(450),
             },
         )
         from app.core.positions.service import list_positions
@@ -1213,7 +1234,7 @@ def test_ui_universe_includes_selected_contract_key_when_eligible(tmp_path):
                 "evaluated_at": "2026-02-17",
                 "strategy": "CSP",
                 "price": 450.0,
-                "expiration": "2026-11-20",
+                "expiration": _EXP,
                 "has_candidates": True,
                 "candidate_count": 1,
             }
@@ -1222,13 +1243,13 @@ def test_ui_universe_includes_selected_contract_key_when_eligible(tmp_path):
             {
                 "symbol": "SPY",
                 "strategy": "CSP",
-                "expiry": "2026-11-20",
+                "expiry": _EXP,
                 "strike": 450.0,
                 "delta": -0.25,
                 "credit_estimate": 2.50,
                 "max_loss": 45000,
                 "why_this_trade": "test",
-                "contract_key": "450-2026-11-20-PUT",
+                "contract_key": _put_key(450),
                 "option_symbol": "SPY  260320P00450000",
             }
         ],
@@ -1250,7 +1271,7 @@ def test_ui_universe_includes_selected_contract_key_when_eligible(tmp_path):
         row = symbols[0]
         assert row.get("symbol") == "SPY"
         assert row.get("verdict") == "ELIGIBLE"
-        assert row.get("selected_contract_key") == "450-2026-11-20-PUT"
+        assert row.get("selected_contract_key") == _put_key(450)
         assert row.get("option_symbol") == "SPY  260320P00450000"
         assert row.get("strike") == 450.0
     finally:
@@ -1476,7 +1497,7 @@ def test_phase16_mark_refresh_writes_state_and_system_health_includes_it(tmp_pat
     positions_dir.mkdir(parents=True, exist_ok=True)
     (positions_dir / "positions.json").write_text(
         '[{"position_id":"pos_1","account_id":"paper","symbol":"AAPL","strategy":"CSP",'
-        '"contracts":1,"strike":150.0,"expiration":"2026-09-25","status":"OPEN",'
+        f'"contracts":1,"strike":150.0,"expiration":"{_EXP}","status":"OPEN",'
         '"opened_at":"2026-01-01T12:00:00Z","credit_expected":100.0}]',
         encoding="utf-8",
     )
@@ -1528,7 +1549,7 @@ def test_phase16_portfolio_risk_notification_throttled(tmp_path):
     positions_dir.mkdir(parents=True, exist_ok=True)
     (positions_dir / "positions.json").write_text(
         '[{"position_id":"pos_1","account_id":"paper","symbol":"AAPL","strategy":"CSP",'
-        '"contracts":5,"strike":200.0,"expiration":"2026-09-25","status":"OPEN",'
+        f'"contracts":5,"strike":200.0,"expiration":"{_EXP}","status":"OPEN",'
         '"opened_at":"2026-01-01T12:00:00Z","credit_expected":500.0}]',
         encoding="utf-8",
     )

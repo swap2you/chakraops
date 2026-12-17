@@ -4,7 +4,9 @@
 
 from __future__ import annotations
 
+import os
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import List, Optional
 
 import pytest
@@ -182,7 +184,13 @@ def test_account_bridge_creates_aliases(monkeypatch: pytest.MonkeyPatch, tmp_pat
     from app.core.accounts import store as accounts_store
     from app.core.accounts.account_bridge_r70 import ensure_broker_accounts_bridged, list_accounts_enriched
 
-    monkeypatch.setenv("OUT_DIR", str(tmp_path / "out"))
+    # The account store writes under get_output_dir(), which follows
+    # SNAPSHOT_OUTPUT_DIR. OUT_DIR does not redirect it. Keep this fixture
+    # off the session-shared pipeline directory so later tests do not inherit
+    # acct_individual and its wheel DTE gate.
+    shared_accounts = Path(os.environ["SNAPSHOT_OUTPUT_DIR"]) / "accounts" / "accounts.json"
+    shared_before = shared_accounts.read_bytes() if shared_accounts.exists() else None
+    monkeypatch.setattr("app.core.settings.get_output_dir", lambda: str(tmp_path / "out"))
     accounts_store._save_all([])  # type: ignore[attr-defined]
     snap = _snap()
     _patch_broker(monkeypatch, snap)
@@ -197,3 +205,7 @@ def test_account_bridge_creates_aliases(monkeypatch: pytest.MonkeyPatch, tmp_pat
     assert default["account_id"] == "acct_individual"
     agentic = next(a for a in enriched if a["account_id"] == "acct_agentic")
     assert agentic.get("execution_eligible") is False
+    if shared_before is None:
+        assert not shared_accounts.exists()
+    else:
+        assert shared_accounts.read_bytes() == shared_before

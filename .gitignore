@@ -41,6 +41,9 @@ deliverables/
 *.db
 logs/
 out/
+# Local ORATS underlying-dailies backtest cache (Parquet + manifest).
+# Runtime only. Already under out/; listed so this cache cannot be committed.
+out/research/orats_hist_dailies/
 # R26.6: data/ contains journal DBs, checklists, reports (back up with scripts/backup_data.sh)
 data/
 *out/*

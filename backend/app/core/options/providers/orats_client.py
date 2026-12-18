@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import logging
-import os
 import time
 from typing import Any, Dict, List, Optional
 
@@ -56,8 +55,13 @@ class OratsDataUnavailableError(OratsAuthError):
 
 
 def _get_token() -> Optional[str]:
-    """Token from env only (ORATS_API_KEY or ORATS_API_TOKEN). Never hardcode."""
-    return (os.getenv("ORATS_API_KEY") or os.getenv("ORATS_API_TOKEN") or "").strip() or None
+    """Canonical ORATS token. ``ORATS_API_TOKEN`` wins over ``ORATS_API_KEY``.
+
+    Whitespace-only env values are unset. The token is never hardcoded or logged.
+    """
+    from app.core.config.orats_secrets import get_orats_token
+
+    return get_orats_token()
 
 
 def _get(

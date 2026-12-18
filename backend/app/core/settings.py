@@ -131,7 +131,8 @@ def load_config(*, reload: bool = False) -> ChakraOpsConfig:
     elif theta_fallback_str.lower() in ("false", "0", "no"):
         theta_fallback = False
     else:
-        theta_fallback = theta_raw.get("fallback_enabled", True)
+        # Fail closed: the yfinance fallback stays off unless config explicitly enables it.
+        theta_fallback = theta_raw.get("fallback_enabled", False)
     
     # Theta endpoint selection: quote_bulk (recommended), ohlc_bulk, auto
     # Per-strike endpoints are deprecated and don't work for Standard subscriptions

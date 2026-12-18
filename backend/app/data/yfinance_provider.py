@@ -1,10 +1,15 @@
 # Copyright 2026 ChakraOps
 # SPDX-License-Identifier: MIT
-"""yfinance price provider implementation (fallback)."""
+"""Optional yfinance price provider (deprecated fallback).
+
+Importing this module does not require yfinance. The dependency is intentionally
+absent from backend/requirements.txt. ORATS is the sole options-data authority.
+"""
 
 from __future__ import annotations
 
 import datetime as dt
+import warnings
 from typing import Optional
 
 import pandas as pd
@@ -16,18 +21,34 @@ except ImportError:
 
 from .price_provider import PriceProvider
 
+YFINANCE_MISSING_MSG = (
+    "yfinance is not installed. It is an optional, deprecated price fallback "
+    "and is intentionally excluded from backend/requirements.txt. "
+    "ORATS is the sole options-data authority; do not add yfinance as a required dependency."
+)
+YFINANCE_DEPRECATION_MSG = (
+    "YFinance price access is deprecated. ORATS is the sole options-data authority. "
+    "yfinance remains an optional extra and is not part of backend/requirements.txt."
+)
+
+
+def guard_yfinance_optional() -> None:
+    """Raise a clear ImportError when yfinance is absent; warn when it is used.
+
+    Mirrors the lazy import in ``stock_snapshot_provider``: module import succeeds
+    without the package, and failure happens only at explicit use.
+    """
+    if yf is None:
+        raise ImportError(YFINANCE_MISSING_MSG)
+    warnings.warn(YFINANCE_DEPRECATION_MSG, DeprecationWarning, stacklevel=2)
+
 
 class YFinanceProvider(PriceProvider):
-    """Fetch daily OHLCV bars from yfinance as a fallback provider."""
+    """Fetch daily OHLCV bars from yfinance as a deprecated optional fallback."""
 
     def __init__(self) -> None:
-        """Initialize yfinance provider."""
-        if yf is None:
-            raise ImportError(
-                "yfinance is not installed. "
-                "Install it with: pip install yfinance\n"
-                "Or use PolygonProvider instead."
-            )
+        """Initialize yfinance provider. Requires the optional yfinance package."""
+        guard_yfinance_optional()
 
     def get_daily(self, symbol: str, lookback: int = 400) -> pd.DataFrame:
         """Return daily OHLCV bars for ``symbol`` with newest rows last."""
@@ -86,4 +107,9 @@ class YFinanceProvider(PriceProvider):
         return df
 
 
-__all__ = ["YFinanceProvider"]
+__all__ = [
+    "YFinanceProvider",
+    "guard_yfinance_optional",
+    "YFINANCE_MISSING_MSG",
+    "YFINANCE_DEPRECATION_MSG",
+]

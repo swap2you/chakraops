@@ -14,7 +14,10 @@ ORATS_BACKTEST_BASE = os.environ.get("ORATS_BACKTEST_BASE", "https://api.orats.i
 
 
 def _token() -> str:
-    return (os.environ.get("ORATS_TOKEN") or os.environ.get("ORATS_API_TOKEN") or "").strip()
+    """Canonical ORATS token. ``ORATS_TOKEN`` is not a credential source."""
+    from app.core.config.orats_secrets import get_orats_token
+
+    return get_orats_token() or ""
 
 
 def probe_orats_backtest_api(*, client: Optional[httpx.Client] = None) -> Dict[str, Any]:

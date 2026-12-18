@@ -111,7 +111,8 @@ def load_config(*, reload: bool = False) -> ChakraOpsConfig:
     elif theta_fallback_str.lower() in ("false", "0", "no"):
         theta_fallback = False
     else:
-        theta_fallback = theta_raw.get("fallback_enabled", True)
+        # Fail closed: the yfinance fallback stays off unless config explicitly enables it.
+        theta_fallback = theta_raw.get("fallback_enabled", False)
     
     theta_config = ThetaConfig(
         base_url=theta_base_url,

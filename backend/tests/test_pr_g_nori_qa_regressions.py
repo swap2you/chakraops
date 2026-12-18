@@ -433,6 +433,7 @@ from app.core.portfolio.strategy_signal_bridge import (  # noqa: E402
     CODE_CC_CONTRACT_QTY_UNCOVERED,
     CODE_CC_CONTRACT_STRIKE_INVALID,
     CODE_CC_SHORT_CALLS_UNKNOWN,
+    CODE_CC_HELD_SHARES_UNKNOWN,
     CODE_CONTRACT_STRATEGY_MISMATCH,
     CODE_CONTRACT_SYMBOL_MISMATCH,
     SnapshotCommitment,
@@ -596,16 +597,16 @@ def test_nor6_n2_bridge_unknown_short_calls_fail_closed():
     assert reconciled_short_call_contracts(unrec, "AAPL") is None
     out = _n_bridge(_n_cc_input(), unrec, _n_cc_contract(), "cc_overlay")
     assert out.signal.action == "HOLD"
-    assert {CODE_CC_SHORT_CALLS_UNKNOWN, CODE_FLOOR_CC_UNCOVERED} & set(out.signal.reason_codes)
+    assert {CODE_CC_SHORT_CALLS_UNKNOWN, CODE_FLOOR_CC_UNCOVERED, CODE_CC_HELD_SHARES_UNKNOWN, CODE_FLOOR_CC_SHARES} & set(out.signal.reason_codes)
 
     # Missing snapshot -> unknown
     miss = _n_bridge(_n_cc_input(), None, _n_cc_contract(), "cc_overlay")
     assert miss.signal.action == "HOLD"
-    assert {CODE_CC_SHORT_CALLS_UNKNOWN, CODE_FLOOR_CC_UNCOVERED} & set(miss.signal.reason_codes)
+    assert {CODE_CC_SHORT_CALLS_UNKNOWN, CODE_FLOOR_CC_UNCOVERED, CODE_CC_HELD_SHARES_UNKNOWN, CODE_FLOOR_CC_SHARES} & set(miss.signal.reason_codes)
 
     # Short-call ledger row without a contract count -> unknown
     no_qty = _n_snap(commitments=[
-        {"commitment_id": "s1", "strategy_id": "existing_stock", "symbol": "AAPL", "sector": "Technology", "amount": 40_000.0},
+        {"commitment_id": "s1", "strategy_id": "existing_stock", "symbol": "AAPL", "sector": "Technology", "amount": 40_000.0, "quantity": 200},
         {"commitment_id": "cc1", "strategy_id": "cc_overlay", "symbol": "AAPL", "sector": "Technology", "amount": 0.0},
     ])
     assert reconciled_short_call_contracts(no_qty, "AAPL") is None
@@ -615,7 +616,7 @@ def test_nor6_n2_bridge_unknown_short_calls_fail_closed():
 
     # Short-call ledger row for another symbol with known count does not affect AAPL
     other = _n_snap(commitments=[
-        {"commitment_id": "s1", "strategy_id": "existing_stock", "symbol": "AAPL", "sector": "Technology", "amount": 40_000.0},
+        {"commitment_id": "s1", "strategy_id": "existing_stock", "symbol": "AAPL", "sector": "Technology", "amount": 40_000.0, "quantity": 200},
         {"commitment_id": "cc1", "strategy_id": "cc_overlay", "symbol": "MSFT", "sector": "Technology", "amount": 0.0, "quantity": 1},
     ])
     assert reconciled_short_call_contracts(other, "AAPL") == 0
@@ -698,3 +699,192 @@ def test_nor6_n3_injected_runner_trade_must_be_in_verified_payload():
                             orats_payload=_fresh_csp_payload(), as_of_date=date(2026, 12, 28), now_utc=NOW_UTC,
                             stage2_runner=_foreign_cc)
     assert cc.available is False and CODE_RUNNER_TRADE_NOT_IN_PAYLOAD in cc.reason_codes
+
+
+# ==========================================================================
+# NOR-7 addendum: N4 (held_shares reconciled to broker), P2-A (contract qty),
+# P2-B (option_type bound to strategy)
+# ==========================================================================
+
+from app.core.portfolio.strategy_signal_bridge import (  # noqa: E402
+    CODE_CC_HELD_SHARES_MISMATCH,
+    CODE_CONTRACT_OPTION_TYPE_MISMATCH,
+    CODE_CONTRACT_QTY_INVALID,
+    reconciled_held_shares,
+)
+from app.core.options.track05_chain_selector import (  # noqa: E402
+    select_xsp_bpcs as _n7_bpcs,
+    select_xsp_iron_condor as _n7_ic,
+)
+
+
+def _n7_broker(aapl_shares=200, short_calls=None, **eq_kw):
+    bs = _good_broker_snap()  # AAPL 200 sh ($40K) + MSFT 100 sh ($30K)
+    eps = []
+    for e in bs.equity_positions:
+        if e.symbol == "AAPL":
+            if aapl_shares is None:
+                continue
+            e.quantity = aapl_shares
+            for k, v in eq_kw.items():
+                setattr(e, k, v)
+        eps.append(e)
+    bs.equity_positions = eps
+    bs.option_positions = [OptionPosition(symbol=s, option_type="call", strike=k, expiration="2027-02-05", quantity=q, side="short")
+                           for s, q, k in (short_calls or [])]
+    return broker_snapshot_to_account_snapshot(
+        bs, reconcile_receipt={"status": "OK", "stale": False, "errors": []}, now_utc=NOW_UTC, margin_borrowed=0.0,
+    )
+
+
+def test_nor7_n4_adapter_preserves_equity_share_quantity():
+    snap = _n7_broker(aapl_shares=200)
+    assert snap.commitments_valid is True
+    rows = {c.symbol: c.quantity for c in snap.commitments if c.strategy_id == "existing_stock"}
+    assert rows["AAPL"] == 200 and rows["MSFT"] == 100
+    assert reconciled_held_shares(snap, "AAPL") == 200
+    assert reconciled_held_shares(snap, "aapl ") == 200
+    assert reconciled_held_shares(snap, "TSLA") == 0  # reconciled ledger explicitly has no TSLA shares
+
+    # Missing / NaN / negative equity quantity or missing symbol -> ledger invalid -> unknown
+    for bad_q in (None, float("nan"), -1):
+        bad = _n7_broker(aapl_shares=200, quantity=bad_q)
+        assert bad.commitments_valid is False, bad_q
+        assert reconciled_held_shares(bad, "AAPL") is None, bad_q
+    nosym = _n7_broker(aapl_shares=200, symbol="")
+    assert nosym.commitments_valid is False and reconciled_held_shares(nosym, "AAPL") is None
+
+    # Unreconciled snapshot -> unknown
+    bs = _good_broker_snap()
+    unrec = broker_snapshot_to_account_snapshot(bs, reconcile_receipt=None, now_utc=NOW_UTC, margin_borrowed=0.0)
+    assert reconciled_held_shares(unrec, "AAPL") is None
+    assert reconciled_held_shares(None, "AAPL") is None
+
+    # Dict snapshot stock rows without share quantity -> unknown (never inferred from market value)
+    d = load_broker_snapshot({
+        "as_of_date": "2026-12-28", "nav": 190_000.0, "existing_stock_value": 40_000.0, "settled_cash": 120_000.0,
+        "short_put_assignment_reserve": 0.0, "holdings_reconciled": True, "margin_borrowed": 0.0,
+        "commitments": [{"commitment_id": "s1", "strategy_id": "existing_stock", "symbol": "AAPL",
+                          "sector": "Technology", "amount": 40_000.0}],
+    })
+    assert reconciled_held_shares(d, "AAPL") is None
+
+
+def test_nor7_n4_bridge_blocks_caller_overstated_held_shares():
+    # Broker 100 AAPL + 1 short call; caller claims 200 -> HOLD (Nori repro 1)
+    s100_1 = _n7_broker(aapl_shares=100, short_calls=[("AAPL", 1, 220.0)])
+    r1 = _n_bridge(_n_cc_input(held_shares=200), s100_1, _n_cc_contract(), "cc_overlay")
+    assert r1.signal.action == "HOLD"
+    assert {CODE_CC_HELD_SHARES_MISMATCH, CODE_FLOOR_CC_UNCOVERED} & set(r1.signal.reason_codes)
+
+    # Broker 100 AAPL, no short call; caller 200, contract qty 2 -> HOLD (Nori repro 2)
+    s100_0 = _n7_broker(aapl_shares=100)
+    r2 = _n_bridge(_n_cc_input(held_shares=200), s100_0, _n_cc_contract(quantity=2), "cc_overlay")
+    assert r2.signal.action == "HOLD"
+    assert {CODE_CC_HELD_SHARES_MISMATCH, CODE_FLOOR_CC_UNCOVERED, CODE_CC_CONTRACT_QTY_UNCOVERED} & set(r2.signal.reason_codes)
+
+    # Broker holds no AAPL; caller 200 -> HOLD (Nori repro 3)
+    s0 = _n7_broker(aapl_shares=None)
+    assert reconciled_held_shares(s0, "AAPL") == 0
+    r3 = _n_bridge(_n_cc_input(held_shares=200), s0, _n_cc_contract(), "cc_overlay")
+    assert r3.signal.action == "HOLD"
+    assert {CODE_CC_HELD_SHARES_MISMATCH, CODE_FLOOR_CC_SHARES} & set(r3.signal.reason_codes)
+
+    # Consistent counts still BUY; caller understating broker shares is not an overstatement
+    s200 = _n7_broker(aapl_shares=200)
+    ok = _n_bridge(_n_cc_input(held_shares=200), s200, _n_cc_contract(), "cc_overlay")
+    assert ok.signal.action == "BUY", ok.signal.reason_codes
+    under = _n_bridge(_n_cc_input(held_shares=100), s200, _n_cc_contract(), "cc_overlay")
+    assert under.signal.action == "BUY", under.signal.reason_codes
+    # caller understates to 100 but contract qty 2 -> effective 100 shares -> only 1 contract covered
+    under2 = _n_bridge(_n_cc_input(held_shares=100), s200, _n_cc_contract(quantity=2), "cc_overlay")
+    assert under2.signal.action == "HOLD"
+
+
+def test_nor7_n4_bridge_unknown_broker_shares_fail_closed():
+    bs = _good_broker_snap()
+    unrec = broker_snapshot_to_account_snapshot(bs, reconcile_receipt=None, now_utc=NOW_UTC, margin_borrowed=0.0)
+    out = _n_bridge(_n_cc_input(held_shares=200), unrec, _n_cc_contract(), "cc_overlay")
+    assert out.signal.action == "HOLD" and {CODE_CC_HELD_SHARES_UNKNOWN, CODE_FLOOR_CC_SHARES} & set(out.signal.reason_codes)
+    miss = _n_bridge(_n_cc_input(held_shares=200), None, _n_cc_contract(), "cc_overlay")
+    assert miss.signal.action == "HOLD" and {CODE_CC_HELD_SHARES_UNKNOWN, CODE_FLOOR_CC_SHARES} & set(miss.signal.reason_codes)
+    bad_q = _n7_broker(aapl_shares=200, quantity=None)
+    out_bad = _n_bridge(_n_cc_input(held_shares=200), bad_q, _n_cc_contract(), "cc_overlay")
+    assert out_bad.signal.action == "HOLD" and {CODE_CC_HELD_SHARES_UNKNOWN, CODE_FLOOR_CC_SHARES} & set(out_bad.signal.reason_codes)
+    # omitted caller held_shares stays fail closed even if broker holds shares (P1-5)
+    s200 = _n7_broker(aapl_shares=200)
+    omitted = _n_bridge(_n_cc_input(held_shares=None), s200, _n_cc_contract(), "cc_overlay")
+    assert omitted.signal.action == "HOLD" and CODE_FLOOR_CC_SHARES in omitted.signal.reason_codes
+
+
+_BAD_QTYS = [None, 0, -1, float("nan"), 1.5, True, "1"]
+
+
+def _n7_csp():
+    c = select_csp_contract("GOOG", 200.0, orats_payload=_fresh_csp_payload("GOOG"), as_of_date=date(2026, 12, 28), now_utc=NOW_UTC)
+    assert c.available is True and c.quantity == 1
+    return c
+
+
+
+@pytest.mark.parametrize("q", _BAD_QTYS)
+def test_nor7_p2a_bridge_rejects_invalid_contract_quantity(q):
+    snap = _n7_broker(aapl_shares=200, short_calls=[("AAPL", 1, 220.0)])
+    cc = _n_bridge(_n_cc_input(held_shares=200), snap, _n_cc_contract(quantity=q), "cc_overlay")
+    assert cc.signal.action == "HOLD", q
+    assert CODE_CONTRACT_QTY_INVALID in cc.signal.reason_codes, q
+    csp = _n_bridge(_mtf(symbol="GOOG"), snap, _dc_replace(_n7_csp(), quantity=q), "wheel_csp", proposed_risk=1_000.0)
+    assert csp.signal.action == "HOLD", q
+    assert CODE_CONTRACT_QTY_INVALID in csp.signal.reason_codes, q
+
+
+def test_nor7_p2a_valid_quantity_still_buys():
+    snap = _n7_broker(aapl_shares=200, short_calls=[("AAPL", 1, 220.0)])
+    cc = _n_bridge(_n_cc_input(held_shares=200), snap, _n_cc_contract(quantity=1), "cc_overlay")
+    assert cc.signal.action == "BUY", cc.signal.reason_codes
+    csp = _n_bridge(_mtf(symbol="GOOG"), snap, _n7_csp(), "wheel_csp", proposed_risk=1_000.0)
+    assert csp.signal.action == "BUY", csp.signal.reason_codes
+
+
+def test_nor7_p2b_option_type_bound_to_strategy():
+    snap = _n7_broker(aapl_shares=200, short_calls=[("AAPL", 1, 220.0)])
+    csp = _n7_csp()
+    for otype in ("CALL", None, "", "IRON_CONDOR"):
+        out = _n_bridge(_mtf(symbol="GOOG"), snap, _dc_replace(csp, option_type=otype), "wheel_csp", proposed_risk=1_000.0)
+        assert out.signal.action == "HOLD", otype
+        assert CODE_CONTRACT_OPTION_TYPE_MISMATCH in out.signal.reason_codes, otype
+    spread_instr = _n_bridge(_mtf(symbol="GOOG"), snap, _dc_replace(csp, instrument="spread"), "wheel_csp", proposed_risk=1_000.0)
+    assert spread_instr.signal.action == "HOLD"
+    assert CODE_CONTRACT_OPTION_TYPE_MISMATCH in spread_instr.signal.reason_codes
+    lower = _n_bridge(_mtf(symbol="GOOG"), snap, _dc_replace(csp, option_type=" put "), "wheel_csp", proposed_risk=1_000.0)
+    assert lower.signal.action == "BUY", lower.signal.reason_codes
+
+    for otype in ("PUT", None):
+        out = _n_bridge(_n_cc_input(held_shares=200), snap, _n_cc_contract(option_type=otype), "cc_overlay")
+        assert out.signal.action == "HOLD", otype
+        assert CODE_CONTRACT_OPTION_TYPE_MISMATCH in out.signal.reason_codes, otype
+
+
+def test_nor7_p2b_multileg_legs_bound_to_strategy():
+    from app.core.portfolio.strategy_signal_bridge import _contract_option_type_ok
+    bpcs = SelectedOptionContract(
+        symbol="XSP", strategy_id="xsp_bpcs", available=True, instrument="spread", option_type="PUT",
+        short_strike=580.0, long_strike=575.0, quantity=1, data_fresh=True,
+    )
+    assert _contract_option_type_ok("xsp_vertical_credit_spread", bpcs) is True
+    assert _contract_option_type_ok("xsp_vertical_credit_spread", _dc_replace(bpcs, option_type="CALL")) is False
+    assert _contract_option_type_ok("xsp_vertical_credit_spread", _dc_replace(bpcs, long_strike=None)) is False
+    assert _contract_option_type_ok("xsp_vertical_credit_spread", _dc_replace(bpcs, long_strike=585.0)) is False
+    assert _contract_option_type_ok("xsp_vertical_credit_spread", _dc_replace(bpcs, instrument="option")) is False
+
+    ic = SelectedOptionContract(
+        symbol="XSP", strategy_id="xsp_iron_condor", available=True, instrument="iron_condor", option_type="IRON_CONDOR",
+        short_strike=580.0, long_strike=575.0, call_short_strike=620.0, call_long_strike=625.0, quantity=1, data_fresh=True,
+    )
+    assert _contract_option_type_ok("xsp_iron_condor", ic) is True
+    assert _contract_option_type_ok("xsp_iron_condor", _dc_replace(ic, option_type="PUT")) is False
+    assert _contract_option_type_ok("xsp_iron_condor", _dc_replace(ic, call_long_strike=None)) is False
+    assert _contract_option_type_ok("xsp_iron_condor", _dc_replace(ic, call_short_strike=None)) is False
+    assert _contract_option_type_ok("xsp_iron_condor", _dc_replace(ic, long_strike=None)) is False
+    assert _contract_option_type_ok("xsp_iron_condor", _dc_replace(ic, call_long_strike=615.0)) is False
+    assert _contract_option_type_ok(None, ic) is False

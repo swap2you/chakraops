@@ -122,6 +122,8 @@ class BrokerAccountSnapshot:
     read_only: bool = True
     commitments_valid: bool = True
     snapshot_issues: List[str] = field(default_factory=list)
+    # N4: True only when the broker reported an empty equity list with market value 0
+    equity_shares_known_zero: bool = False
 
     @property
     def open_option_collateral(self) -> Optional[float]:
@@ -267,6 +269,7 @@ def broker_snapshot_to_account_snapshot(
 
     # P1-6 + P2-2 + P2-4: Equity positions -> stock_val + existing_stock ledger rows
     stock_val: Optional[float] = None
+    equity_rows_empty_zero = False
     raw_equities = getattr(broker_snap, "equity_positions", None)
     if not isinstance(raw_equities, list):
         issues.append("equity_positions_malformed")
@@ -285,6 +288,15 @@ def broker_snapshot_to_account_snapshot(
                 mv_ok = False
                 continue
             mv_sum += mv
+            # N4: preserve share quantity so CC coverage can be reconciled against the broker
+            eq_qty = _num(getattr(eq, "quantity", None))
+            eq_side = str(getattr(eq, "side", "long") or "long").strip().lower()
+            if eq_qty is None or eq_qty < 0.0:
+                issues.append(f"equity_{idx}_unknown_quantity")
+                eq_qty = None
+            elif eq_side not in {"long", ""}:
+                issues.append(f"equity_{idx}_not_long")
+                eq_qty = None
             commitments.append(
                 SnapshotCommitment(
                     commitment_id=f"rh_stock_{idx}_{sym}",
@@ -292,6 +304,7 @@ def broker_snapshot_to_account_snapshot(
                     symbol=sym,
                     sector=sectors.get(sym, "UNKNOWN"),
                     amount=round(mv, 2),
+                    quantity=eq_qty,
                 )
             )
         stock_val = round(mv_sum, 2) if mv_ok else None
@@ -300,6 +313,7 @@ def broker_snapshot_to_account_snapshot(
         bmv = _num(getattr(balances, "market_value", None)) if balances is not None else None
         if bmv is not None and bmv >= 0.0:
             stock_val = round(bmv, 2)
+            equity_rows_empty_zero = bmv == 0.0
         else:
             stock_val = None
             issues.append("equity_market_value_unknown")
@@ -405,6 +419,7 @@ def broker_snapshot_to_account_snapshot(
         read_only=True,
         commitments_valid=not issues,
         snapshot_issues=issues,
+        equity_shares_known_zero=equity_rows_empty_zero and not issues,
     )
 
 def load_broker_snapshot(
@@ -589,6 +604,90 @@ def reconciled_short_call_contracts(snapshot: Optional[BrokerAccountSnapshot], s
             return None
         total += int(q)
     return total
+
+
+_STOCK_STRATEGY_IDS = frozenset({"existing_stock", "stock", "shares", "held_stock"})
+
+CODE_CC_HELD_SHARES_UNKNOWN = "CC_HELD_SHARES_UNRECONCILED"
+CODE_CC_HELD_SHARES_MISMATCH = "CC_HELD_SHARES_MISMATCH"
+CODE_CONTRACT_QTY_INVALID = "ORATS_CONTRACT_QTY_INVALID"
+CODE_CONTRACT_OPTION_TYPE_MISMATCH = "ORATS_CONTRACT_OPTION_TYPE_MISMATCH"
+
+
+def reconciled_held_shares(snapshot: Optional[BrokerAccountSnapshot], symbol: Any) -> Optional[float]:
+    """N4: shares of the symbol held at the broker, from reconciled existing_stock rows.
+
+    Returns 0.0 only when the ledger is reconciled/valid and explicitly shows no shares
+    of the symbol. Returns None (unknown) when unreconciled, ledger invalid, or any
+    existing_stock row lacks a valid non-negative share quantity.
+    """
+    sym = str(symbol or "").strip().upper()
+    if snapshot is None or not sym:
+        return None
+    if snapshot.holdings_reconciled is not True or not snapshot.commitments_valid:
+        return None
+    if not isinstance(snapshot.commitments, list):
+        return None
+    total = 0.0
+    stock_rows = 0
+    for c in snapshot.commitments:
+        if not isinstance(c, SnapshotCommitment):
+            return None
+        sid = str(c.strategy_id or "").strip().lower()
+        if sid not in _STOCK_STRATEGY_IDS:
+            continue
+        stock_rows += 1
+        c_sym = str(c.symbol or "").strip().upper()
+        if not c_sym:
+            return None
+        q = _num(c.quantity)
+        if q is None or q < 0.0:
+            return None
+        if c_sym == sym:
+            total += q
+    if stock_rows == 0 and not snapshot.equity_shares_known_zero:
+        esv = _num(snapshot.existing_stock_value)
+        if esv is None or esv != 0.0:
+            return None
+    return total
+
+
+def _valid_contract_quantity(value: Any) -> bool:
+    """P2-A: contract quantity must be a positive integer (not None/bool/NaN/non-int)."""
+    if value is None or isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return value >= 1
+    if isinstance(value, float):
+        return math.isfinite(value) and value >= 1.0 and value == int(value)
+    return False
+
+
+def _contract_option_type_ok(strategy: Optional[str], contract: Any) -> bool:
+    """P2-B: option_type (and legs for multi-leg strategies) must match the strategy."""
+    otype = str(getattr(contract, "option_type", "") or "").strip().upper()
+    instrument = str(getattr(contract, "instrument", "") or "").strip().lower()
+    if strategy == reg.STRATEGY_WHEEL_CSP:
+        return otype == "PUT" and instrument in {"option", ""}
+    if strategy == reg.STRATEGY_COVERED_CALL_OVERLAY:
+        return otype == "CALL" and instrument in {"option", ""}
+    if strategy == reg.STRATEGY_XSP_VERTICAL_CREDIT_SPREAD:
+        if otype != "PUT" or instrument not in {"spread", ""}:
+            return False
+        short_k = _num(getattr(contract, "short_strike", None))
+        long_k = _num(getattr(contract, "long_strike", None))
+        return short_k is not None and long_k is not None and short_k > 0 and 0 < long_k < short_k
+    if strategy == reg.STRATEGY_XSP_IRON_CONDOR:
+        if otype != "IRON_CONDOR" or instrument not in {"iron_condor", ""}:
+            return False
+        ps = _num(getattr(contract, "short_strike", None))
+        pl = _num(getattr(contract, "long_strike", None))
+        cs = _num(getattr(contract, "call_short_strike", None))
+        cl = _num(getattr(contract, "call_long_strike", None))
+        if None in (ps, pl, cs, cl):
+            return False
+        return pl > 0 and pl < ps and ps < cs and cs < cl
+    return False
 
 
 @dataclass
@@ -792,13 +891,46 @@ def evaluate_bridged_signal(
             if CODE_CONTRACT_STRATEGY_MISMATCH not in codes:
                 codes.append(CODE_CONTRACT_STRATEGY_MISMATCH)
 
+        # P2-A: contract quantity must be a valid positive integer
+        if not _valid_contract_quantity(getattr(selected_contract, "quantity", None)):
+            allowed = False
+            if CODE_CONTRACT_QTY_INVALID not in codes:
+                codes.append(CODE_CONTRACT_QTY_INVALID)
+
+        # P2-B: option type (and legs) must match the strategy
+        if not _contract_option_type_ok(track_strat, selected_contract):
+            allowed = False
+            if CODE_CONTRACT_OPTION_TYPE_MISMATCH not in codes:
+                codes.append(CODE_CONTRACT_OPTION_TYPE_MISMATCH)
+
     # N1 + N2: covered-call entries are bound to the CONTRACT strike and reconciled short calls
     cc_existing_short_calls = signal_input.existing_short_calls
+    cc_held_shares = signal_input.held_shares
     is_cc_entry = (
         _canon_strategy(strategy_track05_id) == reg.STRATEGY_COVERED_CALL_OVERLAY
         and str(signal_input.position_state or "").strip().upper() == "OPEN_SHARES"
     )
     if is_cc_entry:
+        # N4: bind held shares to the reconciled broker snapshot; caller can never overstate
+        snap_hs = reconciled_held_shares(snap, signal_input.symbol)
+        inp_hs_raw = signal_input.held_shares
+        inp_hs = _num(inp_hs_raw)
+        if snap_hs is None:
+            cc_held_shares = None
+            allowed = False
+            if CODE_CC_HELD_SHARES_UNKNOWN not in codes:
+                codes.append(CODE_CC_HELD_SHARES_UNKNOWN)
+        elif inp_hs_raw is None:
+            cc_held_shares = None  # P1-5: omitted caller shares stay fail-closed
+        elif inp_hs is None or inp_hs < 0.0:
+            cc_held_shares = inp_hs_raw  # invalid caller value -> calibration fails closed
+        else:
+            cc_held_shares = min(inp_hs, snap_hs)
+            if inp_hs > snap_hs + 1e-9:
+                allowed = False
+                if CODE_CC_HELD_SHARES_MISMATCH not in codes:
+                    codes.append(CODE_CC_HELD_SHARES_MISMATCH)
+
         derived_sc = reconciled_short_call_contracts(snap, signal_input.symbol)
         inp_sc = signal_input.existing_short_calls
         inp_sc_num = _num(inp_sc)
@@ -831,7 +963,7 @@ def evaluate_bridged_signal(
                 allowed = False
                 if CODE_CC_BELOW_BASIS not in codes:
                     codes.append(CODE_CC_BELOW_BASIS)
-            hs_num = _num(signal_input.held_shares)
+            hs_num = _num(cc_held_shares)
             c_qty = _num(getattr(selected_contract, "quantity", None))
             if (
                 hs_num is not None
@@ -850,6 +982,7 @@ def evaluate_bridged_signal(
         strategy_id=registry_id,
         regime=eff_regime,
         existing_short_calls=cc_existing_short_calls,
+        held_shares=cc_held_shares,
     )
     signal = evaluate_signal(signal_input_copy, gates_allowed=allowed, gate_reason_codes=codes)
     return BridgedSignal(

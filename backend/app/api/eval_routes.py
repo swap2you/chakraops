@@ -26,6 +26,34 @@ def _get_latest_run() -> Optional[Dict[str, Any]]:
         return None
 
 
+def _rejection_summary_field() -> Optional[Dict[str, Any]]:
+    """Additive latest-run field. Missing analytics stay null and do not change other keys."""
+    summary = None
+    try:
+        from app.core.eval.evaluation_store_v2 import get_evaluation_store_v2
+
+        art = get_evaluation_store_v2().get_latest()
+        meta = getattr(art, "metadata", None) if art is not None else None
+        if isinstance(meta, dict) and isinstance(meta.get("rejection_summary"), dict):
+            summary = meta["rejection_summary"]
+    except Exception as exc:
+        logger.warning("[EVAL_API] rejection_summary lookup failed: %s", exc)
+    if summary is None:
+        try:
+            from app.core.observability.rejection_history import latest_rejection_summary
+
+            summary = latest_rejection_summary()
+        except Exception as exc:
+            logger.warning("[EVAL_API] rejection history lookup failed: %s", exc)
+            summary = None
+    try:
+        from app.core.observability.rejection_analytics import sanitize_rejection_summary
+
+        return sanitize_rejection_summary(summary) if isinstance(summary, dict) else None
+    except Exception:
+        return None
+
+
 def build_latest_run_response() -> Dict[str, Any]:
     """
     GET /api/eval/latest-run response.
@@ -42,6 +70,7 @@ def build_latest_run_response() -> Dict[str, Any]:
             "top_ranked": [],
             "warnings": [],
             "throughput": {"wall_time_sec": 0, "requests_estimated": None, "cache_hit_rate_by_endpoint": {}},
+            "rejection_summary": _rejection_summary_field(),
         }
 
     try:
@@ -119,6 +148,7 @@ def build_latest_run_response() -> Dict[str, Any]:
         "top_ranked": top_ranked,
         "warnings": warnings,
         "throughput": throughput,
+        "rejection_summary": _rejection_summary_field(),
     }
     return normalize_latest_run(raw)
 

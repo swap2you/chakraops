@@ -28,6 +28,7 @@ logger = logging.getLogger(__name__)
 _MASTER_ENV = "CHAKRAOPS_SCHEDULER_ENABLED"
 _LEGACY_ENV = "CHAKRAOPS_LEGACY_SCHEDULERS_ENABLED"
 _POLL_SECONDS = 60.0
+_RECONCILE_GATED_JOBS = frozenset({"decision_generation"})
 
 _lifecycle_lock = threading.Lock()
 _stop_event: Optional[threading.Event] = None
@@ -112,12 +113,94 @@ def stop_scheduler_service() -> None:
         logger.info("[OPS_SCHEDULER] stopped")
 
 
+def scheduler_reconciliation_gate() -> Dict[str, Any]:
+    """Fail closed for sizing jobs when any in-scope account receipt is not matched.
+
+    ``acct_individual`` is always in scope. Other aliases are in scope only when
+    that alias already has its own snapshot or receipt, so Roth state cannot be
+    satisfied by the individual book.
+    """
+    try:
+        from app.core.broker.models import ACCOUNT_ALIASES
+        from app.core.broker.snapshot_store import load_reconcile_receipt, load_snapshot
+        from app.core.broker.stale_sizing import reconciliation_fail_closed
+    except Exception:
+        logger.warning("[OPS_SCHEDULER] reconciliation gate imports failed")
+        return _reconcile_gate_blocked(["RECONCILE_MISSING"])
+
+    constraints: list[str] = []
+    checked: list[str] = []
+    details: list[Dict[str, Any]] = []
+    try:
+        aliases = tuple(ACCOUNT_ALIASES)
+    except Exception:
+        aliases = ("acct_individual", "acct_ira_roth", "acct_agentic")
+    for alias in aliases:
+        try:
+            snap = load_snapshot(alias)
+        except Exception:
+            snap = None
+        try:
+            receipt = load_reconcile_receipt(alias)
+        except Exception:
+            receipt = None
+        in_scope = alias == "acct_individual" or snap is not None or receipt is not None
+        if not in_scope:
+            continue
+        gate = reconciliation_fail_closed(receipt, account_alias=alias)
+        checked.append(alias)
+        details.append(
+            {
+                "account_alias": alias,
+                "allowed": gate["allowed"],
+                "status": gate["status"],
+                "constraints": list(gate["constraints"]),
+            }
+        )
+        if not gate["allowed"]:
+            for item in gate["constraints"]:
+                constraints.append(f"{alias}:{item}")
+    allowed = not constraints
+    return {
+        "allowed": allowed,
+        "constraints": constraints,
+        "accounts_checked": checked,
+        "accounts": details,
+        "reason": "RECONCILE_OK" if allowed else "RECONCILE_FAIL_CLOSED",
+        "trade_execution": False,
+        "broker_writes": False,
+    }
+
+
+def _reconcile_gate_blocked(constraints: list[str]) -> Dict[str, Any]:
+    return {
+        "allowed": False,
+        "constraints": list(constraints),
+        "accounts_checked": [],
+        "accounts": [],
+        "reason": "RECONCILE_FAIL_CLOSED",
+        "trade_execution": False,
+        "broker_writes": False,
+    }
+
+
 def run_job_now(job_id: str, *, trigger: str = "manual", run_id: Optional[str] = None) -> Dict[str, Any]:
     registry = get_job_registry()
     definition = registry.get(job_id)
     handler = registry.handler(job_id)
     if definition is None or handler is None:
         raise KeyError(f"unknown job: {job_id}")
+    if job_id in _RECONCILE_GATED_JOBS:
+        gate = scheduler_reconciliation_gate()
+        if not gate.get("allowed"):
+            return {
+                "state": "SKIPPED",
+                "skip_reason": gate.get("reason"),
+                "blocked": True,
+                "reconciliation_gate": gate,
+                "trade_execution": False,
+                "broker_writes": False,
+            }
     return execute_job(definition, handler, trigger=trigger, run_id=run_id)
 
 
@@ -127,6 +210,7 @@ def run_due_jobs(now: Optional[datetime] = None) -> Dict[str, Any]:
     now = now or datetime.now(tz=ZoneInfo("America/New_York"))
     executed = []
     skipped_occurrence = []
+    blocked_reconciliation = []
     for definition in registry.list_jobs():
         if definition.job_id == "recovery_reconciliation":
             continue
@@ -134,6 +218,22 @@ def run_due_jobs(now: Optional[datetime] = None) -> Dict[str, Any]:
             continue
         if not _schedule_due(definition.job_id, definition.schedule_cron, now):
             continue
+        if definition.job_id in _RECONCILE_GATED_JOBS:
+            gate = scheduler_reconciliation_gate()
+            if not gate.get("allowed"):
+                blocked_reconciliation.append(
+                    {
+                        "job_id": definition.job_id,
+                        "reason": gate.get("reason"),
+                        "constraints": list(gate.get("constraints") or []),
+                    }
+                )
+                logger.info(
+                    "[OPS_SCHEDULER] %s fail-closed: %s",
+                    definition.job_id,
+                    gate.get("reason"),
+                )
+                continue
         occ_key = occurrence_key(definition.job_id, now)
         slot = scheduled_slot(definition.job_id, now)
         run_id = str(uuid.uuid4())
@@ -164,6 +264,7 @@ def run_due_jobs(now: Optional[datetime] = None) -> Dict[str, Any]:
     return {
         "executed": executed,
         "skipped_occurrences": skipped_occurrence,
+        "blocked_reconciliation": blocked_reconciliation,
         "missed_run_policy": MISSED_RUN_POLICY,
         "at": now.isoformat(),
     }
@@ -174,6 +275,11 @@ def scheduler_status() -> Dict[str, Any]:
     store = JobRunStore()
     with _lifecycle_lock:
         running = _poll_thread is not None and _poll_thread.is_alive()
+    try:
+        reconciliation_gate = scheduler_reconciliation_gate()
+    except Exception:
+        logger.warning("[OPS_SCHEDULER] reconciliation gate failed closed")
+        reconciliation_gate = _reconcile_gate_blocked(["RECONCILE_MISSING"])
     return {
         "master_enabled": is_master_enabled(),
         "legacy_schedulers_enabled": legacy_schedulers_enabled(),
@@ -182,6 +288,9 @@ def scheduler_status() -> Dict[str, Any]:
         "start_failed": _start_failed,
         "last_tick_at": _last_tick_at,
         "missed_run_policy": MISSED_RUN_POLICY,
+        "reconciliation_gate": reconciliation_gate,
+        "trade_execution": False,
+        "broker_writes": False,
         "jobs": registry.inventory(),
         "recent_runs": store.read_all(limit=20),
     }

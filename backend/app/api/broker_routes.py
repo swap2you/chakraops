@@ -152,13 +152,17 @@ def broker_reconcile_summary(
     snap = load_snapshot(account_alias)
     manual_holdings: list = []
     try:
-        from app.core.portfolio import holdings_db  # type: ignore
+        from app.core.accounts import holdings_db
 
         if hasattr(holdings_db, "list_holdings"):
             manual_holdings = list(holdings_db.list_holdings() or [])
         elif hasattr(holdings_db, "get_holdings"):
             manual_holdings = list(holdings_db.get_holdings() or [])
+    except ImportError:
+        logger.error("holdings_db import failed for reconcile")
+        raise
     except Exception:
+        logger.warning("manual holdings unavailable for reconcile")
         manual_holdings = []
 
     broker_equities = []
@@ -175,3 +179,45 @@ def broker_reconcile_summary(
         }
     )
     return result
+
+
+@router.get("/reconcile/v2")
+def broker_reconcile_v2(
+    account_alias: str = Query("acct_individual"),
+    x_ui_key: str | None = Header(None, alias="x-ui-key"),
+) -> Dict[str, Any]:
+    """Read-only reconcile.v2 report. Does not place orders or mutate the broker."""
+    _require_ui_key(x_ui_key)
+    from app.core.broker.reconcile import FullReconcileReport, build_full_reconcile_for_alias
+    from app.core.broker.snapshot_store import save_reconcile_receipt
+
+    alias = (account_alias or "").strip() or "acct_individual"
+    try:
+        report = build_full_reconcile_for_alias(alias)
+    except Exception as exc:
+        logger.warning("reconcile.v2 failed alias=%s error=%s", alias, type(exc).__name__)
+        from app.core.broker.reconcile import CashReconcileDiff, CollateralReconcileSummary
+
+        report = FullReconcileReport(
+            account_alias=alias,
+            status="ERROR",
+            cash=CashReconcileDiff(account_alias=alias, classification="MISSING"),
+            collateral=CollateralReconcileSummary(account_alias=alias, status="UNKNOWN"),
+            stale=True,
+            errors=[type(exc).__name__],
+            empty_broker_response=True,
+            message="Reconciliation failed closed.",
+            actions=["READ_ONLY", "NO_BROKER_WRITES", "NO_ORDER_ROUTING"],
+        )
+    meta = save_reconcile_receipt(report)
+    body = report.to_dict()
+    body["persist"] = {
+        "saved": meta.get("saved"),
+        "reason": meta.get("reason"),
+        "stale": meta.get("stale"),
+        "account_alias": meta.get("account_alias"),
+    }
+    body["trade_execution"] = False
+    body["broker_writes"] = False
+    body["manual_only"] = True
+    return body

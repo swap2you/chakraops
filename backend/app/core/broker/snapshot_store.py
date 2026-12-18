@@ -54,9 +54,16 @@ def _db_path() -> Path:
     return _store_dir() / "broker_snapshots_r52.db"
 
 
+def _safe_alias(account_alias: str) -> str:
+    return "".join(c if c.isalnum() or c in "-_" else "_" for c in account_alias)
+
+
 def _json_path(account_alias: str) -> Path:
-    safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in account_alias)
-    return _store_dir() / f"snapshot_{safe}.json"
+    return _store_dir() / f"snapshot_{_safe_alias(account_alias)}.json"
+
+
+def _reconcile_json_path(account_alias: str) -> Path:
+    return _store_dir() / f"reconcile_{_safe_alias(account_alias)}.json"
 
 
 def _conn() -> sqlite3.Connection:
@@ -70,6 +77,14 @@ def init_snapshot_store() -> None:
     CREATE TABLE IF NOT EXISTS broker_snapshots (
         account_alias TEXT PRIMARY KEY,
         fetched_at TEXT NOT NULL,
+        stale INTEGER NOT NULL DEFAULT 0,
+        payload_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS reconcile_receipts (
+        account_alias TEXT PRIMARY KEY,
+        generated_at TEXT NOT NULL,
+        status TEXT NOT NULL,
         stale INTEGER NOT NULL DEFAULT 0,
         payload_json TEXT NOT NULL,
         updated_at TEXT NOT NULL
@@ -221,6 +236,146 @@ def _is_zero_wipe(snapshot: BrokerSnapshot) -> bool:
     if not snapshot.balances.looks_like_zero_wipe():
         return False
     return not snapshot.equity_positions and not snapshot.option_positions
+
+
+def load_reconcile_receipt(account_alias: str) -> Optional[Dict[str, Any]]:
+    """Return the stored read-only reconcile receipt for this alias only."""
+    init_snapshot_store()
+    alias = (account_alias or "").strip()
+    if not alias:
+        return None
+    with _LOCK:
+        c = _conn()
+        try:
+            row = c.execute(
+                "SELECT payload_json FROM reconcile_receipts WHERE account_alias=?",
+                (alias,),
+            ).fetchone()
+            if row:
+                payload = json.loads(row["payload_json"])
+                if str(payload.get("account_alias") or "") == alias:
+                    return payload
+        finally:
+            c.close()
+    path = _reconcile_json_path(alias)
+    if path.is_file():
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        if str(payload.get("account_alias") or "") == alias:
+            return payload
+    return None
+
+
+def save_reconcile_receipt(report: Any, *, allow_empty_overwrite: bool = False) -> Dict[str, Any]:
+    """Persist a read-only reconcile.v2 receipt.
+
+    An empty or errored broker response never replaces a receipt that still has
+    balances, holdings, options, or collateral. Accounts stay on separate keys.
+    """
+    init_snapshot_store()
+    payload = report.to_dict() if hasattr(report, "to_dict") else dict(report)
+    alias = str(payload.get("account_alias") or "").strip()
+    if not alias:
+        return {"saved": False, "reason": "missing_account_alias", "stale": True, "account_alias": ""}
+    payload["account_alias"] = alias
+    payload["auto_mutation"] = False
+    payload["trade_execution"] = False
+    payload["broker_writes"] = False
+    payload["manual_only"] = True
+    existing = load_reconcile_receipt(alias)
+    if existing and not allow_empty_overwrite and _receipt_is_destructive(payload, existing):
+        logger.warning("Refusing empty reconcile overwrite alias=%s", alias)
+        marked = dict(existing)
+        marked["stale"] = True
+        errors = list(marked.get("errors") or [])
+        if "zero_wipe_rejected" not in errors:
+            errors.append("zero_wipe_rejected")
+        marked["errors"] = errors
+        marked["account_alias"] = alias
+        _write_reconcile(alias, marked)
+        return {
+            "saved": False,
+            "reason": "zero_wipe_rejected",
+            "stale": True,
+            "account_alias": alias,
+        }
+    _write_reconcile(alias, payload)
+    return {"saved": True, "stale": bool(payload.get("stale")), "account_alias": alias}
+
+
+def _write_reconcile(account_alias: str, payload: Dict[str, Any]) -> None:
+    init_snapshot_store()
+    blob = json.dumps(payload, separators=(",", ":"), sort_keys=True)
+    now = utc_now_iso()
+    generated = str(payload.get("generated_at") or now)
+    status = str(payload.get("status") or "MISSING")
+    with _LOCK:
+        c = _conn()
+        try:
+            c.execute(
+                """
+                INSERT INTO reconcile_receipts (
+                    account_alias, generated_at, status, stale, payload_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(account_alias) DO UPDATE SET
+                    generated_at=excluded.generated_at,
+                    status=excluded.status,
+                    stale=excluded.stale,
+                    payload_json=excluded.payload_json,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    account_alias,
+                    generated,
+                    status,
+                    1 if payload.get("stale") else 0,
+                    blob,
+                    now,
+                ),
+            )
+            c.commit()
+        finally:
+            c.close()
+        try:
+            from app.core.io.atomic import atomic_write_json
+
+            atomic_write_json(_reconcile_json_path(account_alias), payload, indent=2)
+        except OSError as exc:
+            logger.warning("JSON reconcile receipt write failed: %s", type(exc).__name__)
+
+
+def _receipt_has_substance(payload: Dict[str, Any]) -> bool:
+    cash = payload.get("cash") if isinstance(payload.get("cash"), dict) else {}
+    for key in ("book_cash", "broker_cash", "book_buying_power", "broker_buying_power"):
+        value = cash.get(key)
+        if isinstance(value, (int, float)) and float(value) != 0.0:
+            return True
+    if payload.get("holdings") or payload.get("options"):
+        return True
+    collateral = payload.get("collateral") if isinstance(payload.get("collateral"), dict) else {}
+    required = collateral.get("cash_secured_required")
+    if isinstance(required, (int, float)) and float(required) > 0.0:
+        return True
+    contracts = collateral.get("open_short_put_contracts")
+    if isinstance(contracts, (int, float)) and float(contracts) > 0.0:
+        return True
+    return False
+
+
+def _receipt_is_destructive(payload: Dict[str, Any], existing: Optional[Dict[str, Any]]) -> bool:
+    """True when this payload must not replace a substantive stored receipt."""
+    if not existing or not _receipt_has_substance(existing):
+        return False
+    if payload.get("empty_broker_response") is True:
+        return True
+    status = str(payload.get("status") or "").upper()
+    if not _receipt_has_substance(payload):
+        return True
+    if status in {"ERROR", "MISSING", "NO_BROKER"} and payload.get("empty_broker_response") is True:
+        return True
+    return False
 
 
 def _is_empty_failure(snapshot: BrokerSnapshot) -> bool:

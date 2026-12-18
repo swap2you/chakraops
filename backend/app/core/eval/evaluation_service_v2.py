@@ -64,6 +64,36 @@ def _canonical_live_universe_write_is_authorized() -> bool:
     return bool(_CANONICAL_LIVE_UNIVERSE_WRITE_AUTHORIZED.get())
 
 
+def _attach_rejection_analytics(artifact: DecisionArtifactV2) -> DecisionArtifactV2:
+    """Record code-only rejection analytics on the artifact and in rolling history."""
+    try:
+        from app.core.observability.rejection_analytics import summarize_decision_artifact_v2
+        from app.core.observability.rejection_history import append_rejection_summary
+
+        summary = summarize_decision_artifact_v2(artifact)
+        # Decision artifacts stay deterministic: counts and codes only.
+        # Run id and timestamp live on the rolling history row.
+        persisted = {
+            "schema": summary.get("schema") or "rejection_summary.v1",
+            "by_reason": summary.get("by_reason") or {},
+            "by_stage": summary.get("by_stage") or {},
+            "symbol_frequency": summary.get("symbol_frequency") or [],
+            "symbols_considered": summary.get("symbols_considered") or 0,
+            "total_rejections": summary.get("total_rejections") or 0,
+        }
+        meta = dict(artifact.metadata or {})
+        meta["rejection_summary"] = persisted
+        artifact.metadata = meta
+        history_row = dict(persisted)
+        history_row["as_of"] = summary.get("as_of") or ""
+        history_row["date"] = history_row["as_of"]
+        history_row["run_id"] = summary.get("run_id") or str(meta.get("run_id") or "")
+        append_rejection_summary(history_row)
+    except Exception as exc:
+        logger.warning("[EVAL_SVC_V2] rejection analytics failed (non-fatal): %s", exc)
+    return artifact
+
+
 def _require_live_universe_write_authority(mode: str) -> None:
     """Fail closed for canonical LIVE universe writes outside eval_coordinator."""
     if str(mode or "").strip().upper() != "LIVE":
@@ -421,6 +451,7 @@ def evaluate_universe(
         diagnostics_by_symbol=diagnostics_by_symbol,
         warnings=[],
     )
+    artifact = _attach_rejection_analytics(artifact)
 
     # Store (writes to disk)
     store = get_evaluation_store_v2()
@@ -897,6 +928,7 @@ def evaluate_single_symbol_and_merge(symbol: str, mode: str = "LIVE") -> Decisio
             warnings=current.warnings,
         )
 
+    merged = _attach_rejection_analytics(merged)
     store.set_latest(merged)
     logger.info("[EVAL_SVC_V2] evaluate_single_symbol_and_merge: %s merged", sym_upper)
     return merged

@@ -9,13 +9,17 @@ Train window freezes params → OOS evaluate. Prevents look-ahead by:
 
 Does NOT rewrite R27.5 journal backtest. Optional Phase-5 BacktestEngine +
 SnapshotCSVDataSource when a snapshot fixture dir is provided; otherwise
-uses deterministic synthetic trades from a trades JSON fixture.
+uses deterministic synthetic trades from a trades JSON fixture. An optional
+injected BacktestDataSource (for example the local ORATS hist replay adapter)
+replaces the CSV snapshot source and is never contacted over the network by
+this runner.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import tempfile
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime
 from pathlib import Path
@@ -132,33 +136,34 @@ def _apply_fill_adjustment(
     return out
 
 
-def _synthetic_trades_from_snapshots(
-    fixture_dir: Path,
+def _trades_from_data_source(
+    data_source: Any,
     start: date,
     end: date,
     *,
     profile: str,
+    output_dir: Optional[Path] = None,
 ) -> List[Dict[str, Any]]:
-    """Optional Phase-5 SnapshotCSVDataSource path; degrade to empty if unavailable."""
+    """Run Phase-5 BacktestEngine against a BacktestDataSource. Offline."""
     try:
-        from app.backtest.engine import SnapshotCSVDataSource, BacktestEngine, BacktestConfig
+        from app.backtest.engine import BacktestConfig, BacktestEngine
     except Exception as e:
         logger.info("[R40] Phase-5 engine unavailable: %s", e)
         return []
 
-    ds = SnapshotCSVDataSource(fixture_dir)
-    dates = [d for d in ds.list_dates() if start <= d <= end]
+    dates = [d for d in data_source.list_dates() if start <= d <= end]
     if not dates:
         return []
 
     cfg = BacktestConfig(
-        data_source=ds,
+        data_source=data_source,
         strategies=["CSP"],
         fill_model="mid",
         exit_model="hold_to_expiry",
         use_options_layer=False,  # keep offline / deterministic without options selector
         start_date=start,
         end_date=end,
+        output_dir=output_dir,
     )
     report = BacktestEngine(cfg).run()
     out: List[Dict[str, Any]] = []
@@ -182,6 +187,27 @@ def _synthetic_trades_from_snapshots(
             }
         )
     return out
+
+
+def _synthetic_trades_from_snapshots(
+    fixture_dir: Path,
+    start: date,
+    end: date,
+    *,
+    profile: str,
+) -> List[Dict[str, Any]]:
+    """Optional Phase-5 SnapshotCSVDataSource path; degrade to empty if unavailable."""
+    try:
+        from app.backtest.engine import SnapshotCSVDataSource
+    except Exception as e:
+        logger.info("[R40] Phase-5 engine unavailable: %s", e)
+        return []
+    return _trades_from_data_source(
+        SnapshotCSVDataSource(fixture_dir),
+        start,
+        end,
+        profile=profile,
+    )
 
 
 @dataclass
@@ -219,14 +245,18 @@ def run_walk_forward(
     oos_end: str,
     account_capital: float = 150_000.0,
     fill_assumptions: Optional[FillAssumptions] = None,
+    data_source: Optional[Any] = None,
 ) -> WalkForwardResult:
     """Run fixture-driven walk-forward. Offline only. Labelled SIMULATION.
 
     Precedence for trade source:
     1. ``trades_fixture`` JSON if provided
     2. ``fixture_dir / trades.json`` if present
-    3. Phase-5 SnapshotCSVDataSource over ``fixture_dir`` CSVs
-    4. Empty (metrics still returned with zeros / nulls)
+    3. ``data_source`` when injected (any BacktestDataSource; local files only)
+    4. Phase-5 SnapshotCSVDataSource over ``fixture_dir`` CSVs
+    5. Empty (metrics still returned with zeros / nulls)
+
+    Omitting ``data_source`` keeps the SnapshotCSVDataSource path unchanged.
     """
     ts, te = _parse_date(train_start), _parse_date(train_end)
     os_, oe = _parse_date(oos_start), _parse_date(oos_end)
@@ -252,6 +282,17 @@ def run_walk_forward(
     if trades_path is not None and trades_path.is_file():
         all_trades = _load_trades_fixture(trades_path)
         source = "trades_fixture"
+    elif data_source is not None:
+        logger.info("[R40] walk-forward using injected data source")
+        with tempfile.TemporaryDirectory(prefix="chakraops-wf-") as tmp:
+            all_trades = _trades_from_data_source(
+                data_source,
+                ts,
+                oe,
+                profile=profile,
+                output_dir=Path(tmp),
+            )
+        source = "injected_data_source"
     elif fixture_dir_p is not None and fixture_dir_p.is_dir():
         # Prefer CSV snapshots via Phase-5 engine for the combined window, then split
         all_trades = _synthetic_trades_from_snapshots(fixture_dir_p, ts, oe, profile=profile)

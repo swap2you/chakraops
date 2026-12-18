@@ -38,6 +38,11 @@ def _code_to_stage(code: str) -> str:
         "MAX_POSITIONS", "RISK_BUDGET", "SECTOR_CAP", "DELTA_EXPOSURE",
         "RECONCILE_MISSING", "RECONCILE_SCHEMA_INVALID", "RECONCILE_STALE",
         "RECONCILE_NOT_OK", "RECONCILE_COLLATERAL_UNVERIFIED",
+        # PR E shared collateral allocator
+        "HOLDINGS_UNRECONCILED", "SETTLED_CASH_UNKNOWN", "CAPITAL_STATE_INVALID",
+        "MARGIN_BORROWING_DETECTED", "DEPLOYED_CAP", "RESERVE_FLOOR",
+        "TRANCHE_NOT_RELEASED", "TRANCHE_CAP", "SLEEVE_CAP", "SINGLE_NAME_CAP",
+        "COLLATERAL_DOUBLE_COUNT", "COLLATERAL_UNVERIFIED",
     ):
         return "PORTFOLIO"
     # SELECTION: context gating, confidence, generation exclusions
@@ -55,6 +60,7 @@ def _code_to_stage(code: str) -> str:
         return "SELECTION"
     if c in (
         "REGIME_RISK_OFF", "REGIME_UNKNOWN", "REGIME_VIX_UNVERIFIED", "REGIME_VIX_BACKWARDATION",
+        "REGIME_NOT_ALLOWED", "REGIME_TREND_UNVERIFIED", "REGIME_SPY_BELOW_EMA200",
         "REGIME_CONFLICT", "NOT_EVALUATED", "EVALUATION_ERROR",
     ):
         return "REGIME"

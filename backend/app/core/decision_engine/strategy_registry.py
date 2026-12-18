@@ -40,6 +40,10 @@ _STRATEGY_ALIASES: Mapping[str, str] = {
     "call_credit_spread": STRATEGY_XSP_VERTICAL_CREDIT_SPREAD,
     "iron_condor": STRATEGY_XSP_IRON_CONDOR,
     "share_buy": STRATEGY_MOMENTUM_EQUITY,
+    # PR F: Track 05 shortlist ids agreed by Ren & Kai (aliases only; registry entries unchanged).
+    "cc_overlay": STRATEGY_COVERED_CALL_OVERLAY,
+    "xsp_bpcs": STRATEGY_XSP_VERTICAL_CREDIT_SPREAD,
+    "xsp_bull_put_spread": STRATEGY_XSP_VERTICAL_CREDIT_SPREAD,
 }
 
 CODE_STRATEGY_UNKNOWN = "STRATEGY_UNKNOWN"

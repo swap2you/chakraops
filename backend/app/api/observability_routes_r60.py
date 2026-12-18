@@ -27,3 +27,29 @@ def _require_ui_key(x_ui_key: str | None = Header(None, alias="x-ui-key")) -> No
 def observability_status(x_ui_key: str | None = Header(None, alias="x-ui-key")) -> Dict[str, Any]:
     _require_ui_key(x_ui_key)
     return connected_observability_status()
+
+
+@router.get("/rejections")
+def observability_rejections(x_ui_key: str | None = Header(None, alias="x-ui-key")) -> Dict[str, Any]:
+    """Rolling rejection analytics and heatmap. Read-only; no order routing."""
+    _require_ui_key(x_ui_key)
+    from app.core.observability.rejection_analytics import (
+        compute_rejection_heatmap,
+        sanitize_rejection_summary,
+    )
+    from app.core.observability.rejection_history import load_rejection_history
+
+    history = []
+    for row in load_rejection_history():
+        safe = sanitize_rejection_summary(row)
+        if safe is not None:
+            history.append(safe)
+    latest = history[-1] if history else None
+    return {
+        "manual_only": True,
+        "trade_execution": False,
+        "broker_writes": False,
+        "latest": latest,
+        "history_count": len(history),
+        "heatmap": compute_rejection_heatmap(history),
+    }

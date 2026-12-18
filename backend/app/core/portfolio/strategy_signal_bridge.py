@@ -20,12 +20,21 @@ from __future__ import annotations
 import json
 import math
 from dataclasses import dataclass, field, replace
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from zoneinfo import ZoneInfo
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Tuple, Union
 
+from app.core.broker.models import BrokerSnapshot
+from app.core.broker.robinhood_mcp_provider import RobinhoodMcpReadProvider
+from app.core.broker.snapshot_store import load_reconcile_receipt, load_snapshot
 from app.core.decision_engine import strategy_registry as reg
+from app.core.gates.event_blackout_gate import (
+    EventGateResult,
+    evaluate_event_gate,
+    tighten_regime,
+)
+from app.core.options.track05_chain_selector import SelectedOptionContract
 from app.core.decision_engine.signal_engine import (
     MtfSignalInput,
     SignalDecision,
@@ -183,8 +192,168 @@ def _parse_date(value: Any) -> Optional[date]:
     return None
 
 
-def load_broker_snapshot(source: Union[Mapping[str, Any], str, Path, None]) -> Optional[BrokerAccountSnapshot]:
-    """Load a read-only snapshot from a dict or a JSON file path (outside git). None if unreadable."""
+DEFAULT_BROKER_SNAPSHOT_MAX_AGE_SEC = 86_400.0
+
+
+def _parse_iso_utc(value: Any) -> Optional[datetime]:
+    if isinstance(value, datetime):
+        return value.astimezone(timezone.utc) if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    if isinstance(value, str) and value.strip():
+        try:
+            dt = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+            return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+        except ValueError:
+            return None
+    return None
+
+
+def broker_snapshot_to_account_snapshot(
+    broker_snap: BrokerSnapshot,
+    *,
+    reconcile_receipt: Optional[Mapping[str, Any]] = None,
+    as_of_date: Optional[date] = None,
+    max_age_seconds: float = DEFAULT_BROKER_SNAPSHOT_MAX_AGE_SEC,
+    now_utc: Optional[datetime] = None,
+    sector_map: Optional[Mapping[str, str]] = None,
+    margin_borrowed: Optional[float] = 0.0,
+) -> BrokerAccountSnapshot:
+    """Adapt a read-only BrokerSnapshot (R52 / Robinhood MCP) into BrokerAccountSnapshot.
+
+    Fail-closed: stale, errored, empty, zero-wiped, or unreconciled broker snapshots
+    mark commitments_valid=False or holdings_reconciled=False so entries are blocked.
+    Never persists or exposes account numbers (uses stable account_alias only).
+    """
+    issues: List[str] = []
+    now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    fetched_dt = _parse_iso_utc(broker_snap.fetched_at)
+    if fetched_dt is None:
+        issues.append("broker_snapshot_timestamp_missing")
+    else:
+        age = (now - fetched_dt).total_seconds()
+        if age < -60.0:
+            issues.append("broker_snapshot_timestamp_future")
+        elif age > max_age_seconds:
+            issues.append("broker_snapshot_stale")
+    if broker_snap.stale or str(broker_snap.freshness or "").lower() == "stale":
+        issues.append("broker_snapshot_marked_stale")
+    if broker_snap.errors:
+        issues.append("broker_snapshot_has_errors")
+    if str(broker_snap.completeness or "").lower() == "empty" or broker_snap.balances.looks_like_zero_wipe():
+        issues.append("broker_snapshot_empty_or_zero_wipe")
+
+    # Stock value from equity positions (or balances.market_value fallback)
+    stock_val: Optional[float] = None
+    if broker_snap.equity_positions:
+        mv_sum = 0.0
+        mv_ok = True
+        for eq in broker_snap.equity_positions:
+            mv = _num(eq.market_value)
+            if mv is None or mv < 0:
+                mv_ok = False
+                break
+            mv_sum += mv
+        if mv_ok:
+            stock_val = round(mv_sum, 2)
+        elif _num(broker_snap.balances.market_value) is not None:
+            stock_val = _num(broker_snap.balances.market_value)
+    else:
+        stock_val = _num(broker_snap.balances.market_value) if broker_snap.balances.market_value is not None else 0.0
+
+    # Short-put assignment reserve & commitments (no double counting)
+    short_put_reserve = 0.0
+    commitments: List[SnapshotCommitment] = []
+    sectors = {str(k).upper(): str(v) for k, v in (sector_map or {}).items()}
+    for idx, opt in enumerate(broker_snap.option_positions):
+        sym = str(opt.symbol or "").strip().upper()
+        otype = str(opt.option_type or "").strip().lower()
+        side = str(opt.side or "").strip().lower()
+        qty = _num(opt.quantity)
+        strike = _num(opt.strike)
+        if qty is None or qty == 0:
+            continue
+        abs_qty = abs(qty)
+        if otype == "put" and side == "short":
+            if strike is None or strike <= 0:
+                issues.append(f"option_{idx}_missing_strike")
+            else:
+                short_put_reserve += round(strike * 100.0 * abs_qty, 2)
+        elif otype == "call" and side == "short":
+            commitments.append(
+                SnapshotCommitment(
+                    commitment_id=f"rh_cc_{idx}_{sym}",
+                    strategy_id="cc_overlay",
+                    symbol=sym,
+                    sector=sectors.get(sym, "UNKNOWN"),
+                    amount=0.0,
+                )
+            )
+
+    # Holdings reconciliation strictly from verified, non-stale reconcile receipt
+    reconciled: Optional[bool] = False
+    if isinstance(reconcile_receipt, Mapping):
+        r_stale = bool(reconcile_receipt.get("stale"))
+        r_errors = reconcile_receipt.get("errors") or []
+        r_status = str(reconcile_receipt.get("status") or "").strip().upper()
+        if not r_stale and not r_errors and (r_status == "OK" or reconcile_receipt.get("reconciled") is True):
+            reconciled = True
+    else:
+        reconciled = None
+
+    eff_as_of = as_of_date or (fetched_dt.astimezone(_ET).date() if fetched_dt else None)
+    alias = str(broker_snap.account_alias or "unknown").strip() or "unknown"
+    return BrokerAccountSnapshot(
+        as_of_date=eff_as_of,
+        nav=_num(broker_snap.balances.equity),
+        existing_stock_value=stock_val,
+        settled_cash=_num(broker_snap.balances.cash),
+        short_put_assignment_reserve=round(short_put_reserve, 2) if not issues else None,
+        holdings_reconciled=reconciled,
+        margin_borrowed=_num(margin_borrowed),
+        commitments=commitments,
+        source=f"robinhood_snapshot:{alias}",
+        read_only=True,
+        commitments_valid=not issues,
+        snapshot_issues=issues,
+    )
+
+def load_broker_snapshot(
+    source: Union[Mapping[str, Any], BrokerSnapshot, str, Path, None] = None,
+    *,
+    account_alias: Optional[str] = None,
+    provider: Optional[RobinhoodMcpReadProvider] = None,
+    reconcile_receipt: Optional[Mapping[str, Any]] = None,
+    max_age_seconds: float = DEFAULT_BROKER_SNAPSHOT_MAX_AGE_SEC,
+    now_utc: Optional[datetime] = None,
+    sector_map: Optional[Mapping[str, str]] = None,
+) -> Optional[BrokerAccountSnapshot]:
+    """Load a read-only snapshot from a dict, JSON path, BrokerSnapshot, snapshot_store alias, or RobinhoodMcpReadProvider."""
+    if isinstance(source, BrokerSnapshot):
+        receipt = reconcile_receipt if reconcile_receipt is not None else load_reconcile_receipt(source.account_alias)
+        return broker_snapshot_to_account_snapshot(
+            source,
+            reconcile_receipt=receipt,
+            max_age_seconds=max_age_seconds,
+            now_utc=now_utc,
+            sector_map=sector_map,
+        )
+    if source is None and (provider is not None or account_alias):
+        alias = str(account_alias or "").strip()
+        if not alias:
+            return None
+        try:
+            snap_obj = provider.sync_snapshot(alias) if provider is not None else load_snapshot(alias)
+        except Exception:
+            return None
+        if snap_obj is None:
+            return None
+        receipt = reconcile_receipt if reconcile_receipt is not None else load_reconcile_receipt(alias)
+        return broker_snapshot_to_account_snapshot(
+            snap_obj,
+            reconcile_receipt=receipt,
+            max_age_seconds=max_age_seconds,
+            now_utc=now_utc,
+            sector_map=sector_map,
+        )
     data: Any = source
     if isinstance(source, (str, Path)):
         try:
@@ -286,6 +455,8 @@ class BridgedSignal:
     registry_strategy_id: str
     mode_label: str = CANONICAL_MODE_LABEL
     orders_enabled: bool = False
+    event_gate: Optional[EventGateResult] = None
+    selected_contract: Optional[SelectedOptionContract] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -296,6 +467,8 @@ class BridgedSignal:
             "registry_strategy_id": self.registry_strategy_id,
             "mode_label": CANONICAL_MODE_LABEL,
             "orders_enabled": False,
+            "event_gate": self.event_gate.to_dict() if self.event_gate is not None else None,
+            "selected_contract": self.selected_contract.to_dict() if self.selected_contract is not None else None,
         }
 
 
@@ -314,6 +487,9 @@ def evaluate_bridged_signal(
     spy_above_ema200: Optional[bool] = None,
     level3_verified: bool = False,
     gate_config: Optional[RiskGateConfig] = None,
+    event_gate_input: Optional[Mapping[str, Any]] = None,
+    event_gate_result: Optional[EventGateResult] = None,
+    selected_contract: Optional[SelectedOptionContract] = None,
 ) -> BridgedSignal:
     """Run PR F gates, PR E allocator and the signal engine for one candidate (advisory)."""
     register_track05_top4()
@@ -378,7 +554,20 @@ def evaluate_bridged_signal(
     elif not allocation.approved:
         codes.extend(c for c in allocation.reason_codes if c not in codes)
 
-    signal_input_copy = replace(signal_input, strategy_id=registry_id)
+    ev_res = event_gate_result
+    if ev_res is None and event_gate_input is not None:
+        ev_res = evaluate_event_gate(event_gate_input)
+    eff_regime = signal_input.regime
+    if ev_res is not None:
+        eff_regime = tighten_regime(eff_regime, ev_res.regime_override)
+        if not ev_res.allow_entry:
+            allowed = False
+            codes.extend(c for c in ev_res.reasons if c not in codes)
+    if selected_contract is not None:
+        if not selected_contract.data_fresh or not selected_contract.available:
+            allowed = False
+            codes.extend(c for c in selected_contract.reason_codes if c not in codes)
+    signal_input_copy = replace(signal_input, strategy_id=registry_id, regime=eff_regime)
     signal = evaluate_signal(signal_input_copy, gates_allowed=allowed, gate_reason_codes=codes)
     return BridgedSignal(
         signal=signal,
@@ -386,4 +575,6 @@ def evaluate_bridged_signal(
         allocation=allocation,
         strategy_track05_id=strategy_track05_id,
         registry_strategy_id=registry_id,
+        event_gate=ev_res,
+        selected_contract=selected_contract,
     )

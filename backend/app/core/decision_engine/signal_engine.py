@@ -26,6 +26,18 @@ import math
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
+from app.core.decision_engine.round4_rules import (
+    check_round4_entry,
+    evaluate_round4_management,
+)
+from app.core.decision_engine.round5_soft_bands import evaluate_round5_soft_bands
+from app.core.decision_engine.signal_calibration import (
+    CODE_GRADE_C_PAPER_ONLY,
+    CODE_SCORE_BELOW_MIN,
+    rank_daily_candidates,
+    score_texture_0_100,
+)
+
 SCHEMA_VERSION = "signal.v1"
 CANONICAL_MODE_LABEL = "PAPER / WATCHLIST"
 
@@ -72,6 +84,12 @@ class SignalEngineConfig:
     support_proximity_atr: float = 1.5
     max_data_age_seconds: float = 86_400.0
     max_future_skew_seconds: float = 0.0  # any future-dated input fails closed
+    # Calibration hook (Ren 06-signal-calibration-proposal): hard risk guardrails stay
+    # mandatory while soft-warning / tiered grading can be tuned without bypassing gates.
+    tiered_grading: bool = True
+    soft_warning_mode: bool = False
+    use_calibrated_scoring: bool = False
+    allow_quick_partial_band: bool = False
 
 
 @dataclass(frozen=True)
@@ -107,6 +125,25 @@ class MtfSignalInput:
     profit_target_hit: Optional[bool] = None  # >= 50% of credit captured
     dte: Optional[int] = None
     strategy_id: str = "wheel_csp"
+    # PR G: Round 4 optional entry & management fields (all optional for backward compat)
+    vix: Optional[float] = None
+    original_credit: Optional[float] = None
+    current_debit: Optional[float] = None
+    short_abs_delta: Optional[float] = None
+    short_strike: Optional[float] = None
+    is_repair: bool = False
+    proposed_dte: Optional[int] = None
+    proposed_delta: Optional[float] = None
+    call_extrinsic: Optional[float] = None
+    upcoming_dividend: Optional[float] = None
+    short_call_itm: bool = False
+    share_retention_required: bool = False
+    # PR G: REN-6 calibration & CC/XSP fields
+    vrp_ratio: Optional[float] = None
+    held_shares: Optional[int] = None
+    cost_basis: Optional[float] = None
+    proposed_strike: Optional[float] = None
+    allow_quick_partial: bool = False
 
 
 @dataclass
@@ -128,6 +165,9 @@ class SignalDecision:
     action_detail: str = ""
     grade: str = ""
     trend_ok: Optional[bool] = None
+    warnings: List[str] = field(default_factory=list)
+    management_priority: Optional[str] = None
+    size_multiplier: float = 1.0
     mode_label: str = CANONICAL_MODE_LABEL
     manual_only: bool = True
     orders_enabled: bool = False
@@ -152,6 +192,9 @@ class SignalDecision:
             "action_detail": self.action_detail,
             "grade": self.grade,
             "trend_ok": self.trend_ok,
+            "warnings": list(self.warnings),
+            "management_priority": self.management_priority,
+            "size_multiplier": self.size_multiplier,
             "mode": CANONICAL_MODE_LABEL,
             "manual_only": True,
             "orders_enabled": False,
@@ -225,7 +268,9 @@ def _data_block_reasons(inp: MtfSignalInput, cfg: SignalEngineConfig) -> List[st
     return seen
 
 
-_COVERED_CALL_IDS = frozenset({"cc_overlay", "covered_call_overlay", "cc", "covered_call"})
+_COVERED_CALL_IDS = frozenset({"cc_overlay", "covered_call_overlay", "cc", "covered_call", "cc_repair"})
+_XSP_BPCS_IDS = frozenset({"xsp_bpcs", "xsp_vertical_credit_spread"})
+_XSP_IC_IDS = frozenset({"xsp_iron_condor"})
 
 
 def _dte(value: Any) -> Optional[int]:
@@ -322,8 +367,33 @@ def evaluate_signal(
     decision.invalidation_rule = f"daily close < EMA50 - {cfg.stop_atr_mult} x ATR (${stop_level:,.2f})"
     has_position = state in OPEN_POSITION_STATES
 
-    # 2) SELL (risk signal wins)
+    # 2) SELL (risk signal wins) + PR G Round 4 management checkpoints
     if has_position:
+        r4_mgmt = None
+        if state in {STATE_OPEN_SHORT_PUT, STATE_OPEN_SPREAD, STATE_OPEN_COVERED_CALL} and any(
+            x is not None
+            for x in (
+                inp.original_credit,
+                inp.current_debit,
+                inp.short_abs_delta,
+                inp.short_strike,
+                inp.call_extrinsic,
+            )
+        ):
+            r4_mgmt = evaluate_round4_management(
+                inp.strategy_id,
+                dte=_dte(inp.dte),
+                original_credit=inp.original_credit,
+                current_debit=inp.current_debit,
+                short_abs_delta=inp.short_abs_delta,
+                spot=close,
+                short_strike=inp.short_strike,
+                option_type="CALL" if state == STATE_OPEN_COVERED_CALL else "PUT",
+                call_extrinsic=inp.call_extrinsic,
+                upcoming_dividend=inp.upcoming_dividend,
+                is_itm=bool(inp.short_call_itm),
+                share_retention_required=bool(inp.share_retention_required),
+            )
         sell_codes: List[str] = []
         if state in {STATE_OPEN_SHARES, STATE_OPEN_COVERED_CALL}:
             if close < stop_level:
@@ -340,6 +410,11 @@ def evaluate_signal(
                 sell_codes.append("SUPPORT_BREAK")
             if regime == REGIME_RISK_OFF and inp.short_put_tested is True:
                 sell_codes.append("RISK_OFF_AND_TESTED")
+        if r4_mgmt is not None and r4_mgmt.action == ACTION_SELL:
+            for code in r4_mgmt.reason_codes:
+                if code not in sell_codes:
+                    sell_codes.append(code)
+            decision.management_priority = r4_mgmt.priority
         if sell_codes:
             decision.action = ACTION_SELL
             decision.reason_codes = sell_codes
@@ -359,13 +434,35 @@ def evaluate_signal(
             dte_val = _dte(inp.dte)
             if dte_val is not None and dte_val <= 21:
                 trim_codes.append("MANAGE_21_DTE")
+        if r4_mgmt is not None and r4_mgmt.action == ACTION_TRIM:
+            for code in r4_mgmt.reason_codes:
+                if code not in trim_codes:
+                    trim_codes.append(code)
+            decision.management_priority = r4_mgmt.priority
+        if (
+            (cfg.allow_quick_partial_band or inp.allow_quick_partial)
+            and state in {STATE_OPEN_SHORT_PUT, STATE_OPEN_SPREAD, STATE_OPEN_COVERED_CALL}
+            and inp.original_credit is not None
+            and inp.current_debit is not None
+        ):
+            r5_soft = evaluate_round5_soft_bands(
+                original_credit=inp.original_credit,
+                current_debit=inp.current_debit,
+                dte=_dte(inp.dte),
+                allow_quick_partial=True,
+            )
+            decision.warnings.extend(w for w in r5_soft.warnings if w not in decision.warnings)
+            if r5_soft.suggested_action == ACTION_TRIM:
+                for code in r5_soft.reason_codes:
+                    if code not in trim_codes:
+                        trim_codes.append(code)
         if trim_codes:
             decision.action = ACTION_TRIM
             decision.reason_codes = trim_codes
             decision.reasons = [f"{c}: partial reduction / profit management." for c in trim_codes]
             return decision
 
-    # 5/6) Entry setups
+    # 5/6) Entry setups (PR G: fixes cc_overlay entry path & XSP routing; supports REN-6 0-100 scoring)
     entry_action: Optional[str] = None
     entry_codes: List[str] = []
     ivr = _num(inp.iv_rank)
@@ -373,28 +470,84 @@ def evaluate_signal(
     if state == STATE_FLAT and strat in _COVERED_CALL_IDS:
         # Covered-call overlay needs verified held shares; never a FLAT CSP-style BUY.
         entry_codes.append("CC_REQUIRES_HELD_SHARES")
-    elif state == STATE_FLAT:
-        csp_gate = (
-            regime != REGIME_RISK_OFF
-            and flags["trend_ok"]
-            and cfg.rsi_csp_min <= float(inp.rsi) <= cfg.rsi_csp_max
-            and float(inp.adx) >= cfg.adx_min
-            and inp.rs_up is True
-            and float(inp.atr_pct) < cfg.atr_pct_max
-            and float(inp.hv_ratio) <= cfg.hv_ratio_max
-            and ivr is not None
-            and ivr >= cfg.ivr_min
+    elif state == STATE_OPEN_SHARES and strat in _COVERED_CALL_IDS:
+        # Bug fix 1 (Ren REN-6): dedicated cc_overlay entry path (never falls into share-ADD)
+        tex = score_texture_0_100(
+            inp,
+            strategy_id="cc_overlay",
+            held_shares=inp.held_shares,
+            proposed_strike=inp.proposed_strike,
+            cost_basis=inp.cost_basis,
         )
-        if csp_gate:
+        decision.score = int(round(tex.score))
+        decision.score_components = {k: int(round(v)) for k, v in tex.components.items()}
+        decision.grade = tex.grade
+        decision.size_multiplier = tex.effective_size_multiplier
+        if not tex.floor_passed:
+            entry_codes.extend(tex.floor_reasons)
+        elif tex.actionable:
             entry_action = ACTION_BUY
-            support = _num(inp.support)
-            grade_a = (
-                support is not None and 0 <= (close - support) <= cfg.support_proximity_atr * atr
+            entry_codes.append("CC_REPAIR_SETUP" if inp.is_repair else "CC_INCOME_SETUP")
+        elif tex.grade == "C":
+            entry_codes.append(CODE_GRADE_C_PAPER_ONLY)
+        else:
+            entry_codes.append(CODE_SCORE_BELOW_MIN)
+    elif state == STATE_FLAT and strat in (_XSP_BPCS_IDS | _XSP_IC_IDS):
+        # Bug fix 2 (Ren REN-6): XSP strategies bypass single-stock CSP gate & use XSP rubrics
+        xsp_sid = "xsp_iron_condor" if strat in _XSP_IC_IDS else "xsp_bpcs"
+        tex = score_texture_0_100(inp, strategy_id=xsp_sid)
+        decision.score = int(round(tex.score))
+        decision.score_components = {k: int(round(v)) for k, v in tex.components.items()}
+        decision.grade = tex.grade
+        decision.size_multiplier = tex.effective_size_multiplier
+        if not tex.floor_passed:
+            entry_codes.extend(tex.floor_reasons)
+        elif tex.actionable:
+            entry_action = ACTION_BUY
+            entry_codes.append("XSP_IRON_CONDOR_SETUP" if xsp_sid == "xsp_iron_condor" else "XSP_BPCS_SETUP")
+        elif tex.grade == "C":
+            entry_codes.append(CODE_GRADE_C_PAPER_ONLY)
+        else:
+            entry_codes.append(CODE_SCORE_BELOW_MIN)
+    elif state == STATE_FLAT:
+        if cfg.use_calibrated_scoring:
+            tex = score_texture_0_100(inp, strategy_id="wheel_csp")
+            decision.score = int(round(tex.score))
+            decision.score_components = {k: int(round(v)) for k, v in tex.components.items()}
+            decision.grade = tex.grade
+            decision.size_multiplier = tex.effective_size_multiplier
+            if not tex.floor_passed:
+                entry_codes.extend(tex.floor_reasons)
+            elif tex.actionable:
+                entry_action = ACTION_BUY
+                entry_codes.append("CSP_SETUP")
+            elif tex.grade == "C":
+                entry_codes.append(CODE_GRADE_C_PAPER_ONLY)
+            else:
+                entry_codes.append(CODE_SCORE_BELOW_MIN)
+        else:
+            csp_gate = (
+                regime != REGIME_RISK_OFF
+                and flags["trend_ok"]
+                and cfg.rsi_csp_min <= float(inp.rsi) <= cfg.rsi_csp_max
+                and float(inp.adx) >= cfg.adx_min
+                and inp.rs_up is True
+                and float(inp.atr_pct) < cfg.atr_pct_max
+                and float(inp.hv_ratio) <= cfg.hv_ratio_max
+                and ivr is not None
+                and ivr >= cfg.ivr_min
             )
-            decision.grade = "A" if grade_a else "B"
-            entry_codes.append("CSP_SETUP")
-        elif ivr is None:
-            entry_codes.append("IVR_UNKNOWN")
+            if csp_gate:
+                entry_action = ACTION_BUY
+                support = _num(inp.support)
+                grade_a = (
+                    support is not None and 0 <= (close - support) <= cfg.support_proximity_atr * atr
+                )
+                decision.grade = "A" if grade_a else "B"
+                decision.size_multiplier = 1.0 if grade_a else 0.60
+                entry_codes.append("CSP_SETUP")
+            elif ivr is None:
+                entry_codes.append("IVR_UNKNOWN")
     elif state in {STATE_OPEN_SHARES, STATE_OPEN_SHORT_PUT}:
         add_ok = (
             regime == REGIME_RISK_ON
@@ -414,6 +567,21 @@ def evaluate_signal(
         elif inp.at_or_above_cost is None or inp.added_within_5d is None:
             entry_codes.append("ADD_PRECONDITION_UNKNOWN")
 
+    # PR G: Round 4 entry window validation when contract DTE/delta is provided
+    if entry_action is not None and (inp.proposed_dte is not None or inp.proposed_delta is not None):
+        r4_entry = check_round4_entry(
+            inp.strategy_id,
+            dte=_dte(inp.proposed_dte),
+            abs_delta=inp.proposed_delta,
+            vix=inp.vix,
+            regime=regime,
+            is_repair=bool(inp.is_repair),
+        )
+        decision.warnings.extend(w for w in r4_entry.warnings if w not in decision.warnings)
+        if not r4_entry.allowed:
+            entry_action = None
+            entry_codes = list(r4_entry.reason_codes)
+
     decision.raw_entry_action = entry_action
     if entry_action is None:
         decision.action = ACTION_HOLD
@@ -432,3 +600,26 @@ def evaluate_signal(
     decision.reason_codes = entry_codes
     decision.reasons = [f"{entry_action} setup and all portfolio gates pass (advisory, manual only)."]
     return decision
+
+
+def evaluate_calibrated_signal(
+    inp: MtfSignalInput,
+    *,
+    gates_allowed: Optional[bool] = None,
+    gate_reason_codes: Optional[List[str]] = None,
+    allow_quick_partial_band: bool = False,
+) -> SignalDecision:
+    """Evaluate one ticker with Ren REN-6 0-100 calibrated texture scoring enabled."""
+    cfg = SignalEngineConfig(
+        use_calibrated_scoring=True,
+        allow_quick_partial_band=allow_quick_partial_band,
+    )
+    return evaluate_signal(
+        inp,
+        gates_allowed=gates_allowed,
+        gate_reason_codes=gate_reason_codes,
+        config=cfg,
+    )
+
+
+__all__ = ["evaluate_signal", "evaluate_calibrated_signal", "rank_daily_candidates"]

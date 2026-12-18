@@ -52,7 +52,15 @@ class RobinhoodTicket:
     gate_mode: Optional[str] = None
     blocking_reasons: List[str] = field(default_factory=list)
     data_fresh: Optional[bool] = None
-    paper_only: bool = True  # PR F is PAPER / WATCHLIST; badge is always shown while True
+    paper_only: bool = True  # PR F/G is PAPER / WATCHLIST; badge is always shown while True
+    # PR G: multi-leg & live ORATS payoff fields (optional for backward compatibility)
+    call_short_strike: Optional[float] = None
+    call_long_strike: Optional[float] = None
+    max_loss: Optional[float] = None
+    max_profit: Optional[float] = None
+    dte: Optional[int] = None
+    short_delta: Optional[float] = None
+    data_timestamp_utc: Optional[str] = None
 
 
 def _finite(value: Any) -> Optional[float]:
@@ -102,6 +110,11 @@ def _strike_text(t: RobinhoodTicket) -> str:
     if sv is None or sv <= 0:
         return "N/A"
     base = f"${t.strike:,.2f} {(t.option_type or '').upper()}".strip()
+    if t.instrument == "iron_condor" and t.long_strike is not None and t.call_short_strike is not None and t.call_long_strike is not None:
+        return (
+            f"Put ${t.strike:,.2f}/${t.long_strike:,.2f} · "
+            f"Call ${t.call_short_strike:,.2f}/${t.call_long_strike:,.2f} IRON CONDOR"
+        )
     if t.long_strike is not None:
         base = f"${t.strike:,.2f} / ${t.long_strike:,.2f} {(t.option_type or '').upper()}".strip()
     return base
@@ -121,7 +134,7 @@ def robinhood_app_steps(t: RobinhoodTicket) -> List[str]:
             f"Order type: **Limit** · Qty **{qty}** shares · Limit **{_money(t.limit_price)}**",
             "Review the ticket → confirm manually (or skip)",
         ]
-    legs = "spread / condor legs" if t.instrument == "spread" else f"**{_strike_text(t)}**"
+    legs = "spread / condor legs" if t.instrument in {"spread", "iron_condor"} else f"**{_strike_text(t)}**"
     return [
         f"Open Robinhood → search **{ticker}** → **Trade** → **Trade Options**",
         f"Pick expiry **{t.expiration or 'N/A'}** → select {legs}",
@@ -163,6 +176,13 @@ def format_whatsapp_ticket(t: RobinhoodTicket) -> str:
         f"{t.quantity if t.quantity is not None else 'N/A'}",
         f"- **Limit Price:** {_money(t.limit_price)}",
         f"- **Collateral:** {_money(t.collateral)}",
+    ]
+    if _finite(t.max_loss) is not None:
+        lines.append(f"- **Max Loss:** {_money(t.max_loss)}")
+    if t.dte is not None:
+        delta_txt = f" · |Δ| {abs(float(t.short_delta)):.2f}" if _finite(t.short_delta) is not None else ""
+        lines.append(f"- **DTE / Delta:** {t.dte} DTE{delta_txt}")
+    lines += [
         "",
         "**🛡️ Gate Status**",
     ]
@@ -192,3 +212,64 @@ def format_whatsapp_ticket(t: RobinhoodTicket) -> str:
 
     lines += ["", "🔒 Manual only · broker read-only · $0 margin"]
     return "\n".join(lines)
+
+
+def build_ticket_from_bridged_signal(
+    bridged: Any,
+    contract: Any = None,
+    *,
+    why: str = "",
+    invalidation: str = "",
+    paper_only: bool = True,
+) -> RobinhoodTicket:
+    """Populate a RobinhoodTicket from a BridgedSignal + SelectedOptionContract.
+
+    Replaces N/A placeholders with live/cached ORATS strike, expiry, quantity,
+    limit price, collateral, and max-loss math whenever freshness passes.
+    Fails closed (data_fresh=False, paper_only=True) if contract data is stale/unavailable.
+    """
+    sig = bridged.signal
+    gates = bridged.gates
+    c = contract if contract is not None else getattr(bridged, "selected_contract", None)
+    c_ok = bool(c is not None and getattr(c, "available", False) and getattr(c, "data_fresh", False))
+    data_fresh = bool(getattr(c, "data_fresh", False)) if c is not None else False
+    eff_paper_only = bool(paper_only or (c is not None and getattr(c, "paper_only", True)) or (not c_ok))
+    blocking = list(getattr(gates, "blocking_codes", []) or [])
+    for rc in getattr(sig, "reason_codes", []) or []:
+        if rc not in blocking and sig.action in {"HOLD", "BLOCKED"}:
+            blocking.append(rc)
+    if c is not None:
+        for rc in getattr(c, "reason_codes", []) or []:
+            if rc not in blocking:
+                blocking.append(rc)
+
+    inv_text = invalidation.strip() or getattr(sig, "invalidation_rule", "") or ""
+    why_text = why.strip() or ("; ".join(getattr(sig, "reasons", [])[:2]))
+    return RobinhoodTicket(
+        ticker=sig.symbol,
+        action=sig.action,
+        strategy=getattr(bridged, "strategy_track05_id", sig.strategy_id),
+        instrument=getattr(c, "instrument", "option") if c_ok else "option",
+        option_type=getattr(c, "option_type", None) if c_ok else None,
+        order_side=getattr(c, "order_side", "Sell to open") if c_ok else None,
+        strike=getattr(c, "short_strike", None) if c_ok else None,
+        long_strike=getattr(c, "long_strike", None) if c_ok else None,
+        call_short_strike=getattr(c, "call_short_strike", None) if c_ok else None,
+        call_long_strike=getattr(c, "call_long_strike", None) if c_ok else None,
+        expiration=getattr(c, "expiration", None) if c_ok else None,
+        quantity=getattr(c, "quantity", None) if c_ok else None,
+        limit_price=getattr(c, "limit_price", None) if c_ok else None,
+        collateral=getattr(c, "collateral", None) if c_ok else None,
+        max_loss=getattr(c, "max_loss", None) if c_ok else None,
+        max_profit=getattr(c, "max_profit", None) if c_ok else None,
+        dte=getattr(c, "dte", None) if c_ok else None,
+        short_delta=getattr(c, "short_delta", None) if c_ok else None,
+        data_timestamp_utc=getattr(c, "data_timestamp_utc", None) if c is not None else None,
+        invalidation=inv_text,
+        why=why_text,
+        gate_allowed=bool(getattr(gates, "allowed", False) and (sig.gates_allowed is True)),
+        gate_mode=getattr(gates, "mode", None),
+        blocking_reasons=blocking,
+        data_fresh=data_fresh,
+        paper_only=eff_paper_only,
+    )

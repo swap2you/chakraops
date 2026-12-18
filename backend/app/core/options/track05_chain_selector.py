@@ -50,6 +50,7 @@ CODE_ORATS_STALE_OR_INVALID = "ORATS_CHAIN_STALE_OR_INVALID"
 CODE_ORATS_UNAVAILABLE = "ORATS_CHAIN_UNAVAILABLE"
 CODE_NO_QUALIFYING_CONTRACT = "NO_QUALIFYING_OPTION_CONTRACT"
 CODE_QUOTE_INVALID = "ORATS_QUOTE_INVALID"
+CODE_RUNNER_TRADE_NOT_IN_PAYLOAD = "ORATS_RUNNER_TRADE_NOT_IN_VERIFIED_PAYLOAD"
 CODE_CC_BELOW_COST_BASIS = "CC_STRIKE_BELOW_COST_BASIS"
 CODE_CC_BASIS_UNKNOWN = "CC_COST_BASIS_UNKNOWN"
 CODE_CC_SHARES_REQUIRED = "CC_REQUIRES_100_SHARES"
@@ -254,6 +255,28 @@ def _row_call_delta(row: Mapping[str, Any]) -> Optional[float]:
     return None
 
 
+def _runner_trade_in_verified_payload(trade: Mapping[str, Any], payload: Any, *, symbol: str) -> bool:
+    """N3: an injected stage2_runner trade must reference a strike listed in the verified payload.
+
+    Only identity (symbol + strike) is bound here; quote / expiry / delta validity of the
+    runner trade is still enforced afterwards by the single-leg trade validation.
+    """
+    t_strike = _num(trade.get("strike"))
+    if t_strike is None or t_strike <= 0.0:
+        return False
+    t_sym = str(trade.get("symbol") or trade.get("ticker") or "").strip().upper()
+    if t_sym and t_sym != symbol:
+        return False
+    for r in _extract_chain_rows(payload):
+        r_sym = str(r.get("ticker") or r.get("symbol") or "").strip().upper()
+        if r_sym and r_sym != symbol:
+            continue
+        r_strike = _num(r.get("strike"))
+        if r_strike is not None and abs(r_strike - t_strike) <= 1e-6:
+            return True
+    return False
+
+
 def _select_single_leg_from_payload(
     payload: Any,
     *,
@@ -404,6 +427,11 @@ def select_csp_contract(
             delta_hi=win.delta_hi,
         )
         trade = res.selected_trade if (res and res.success and isinstance(res.selected_trade, Mapping)) else None
+        if trade is not None and not _runner_trade_in_verified_payload(trade, orats_payload, symbol=sym):
+            return _fail_contract(
+                sym, "wheel_csp", fresh, [CODE_RUNNER_TRADE_NOT_IN_PAYLOAD],
+                option_type="PUT", data_fresh=True, paper_only=paper_only,
+            )
     else:
         # P1-2: select directly from the exact freshness-verified payload (no unchecked second fetch)
         trade = _select_single_leg_from_payload(
@@ -480,7 +508,7 @@ def select_cc_contract(
     spot: float,
     *,
     held_shares: Optional[int] = None,
-    existing_short_call_contracts: int = 0,
+    existing_short_call_contracts: Optional[int] = None,
     cost_basis: Optional[float] = None,
     is_repair: bool = False,
     orats_payload: Any = None,
@@ -543,6 +571,11 @@ def select_cc_contract(
             delta_hi=win.delta_hi,
         )
         trade = res.selected_trade if (res and res.success and isinstance(res.selected_trade, Mapping)) else None
+        if trade is not None and not _runner_trade_in_verified_payload(trade, orats_payload, symbol=sym):
+            return _fail_contract(
+                sym, "cc_overlay", fresh, [CODE_RUNNER_TRADE_NOT_IN_PAYLOAD],
+                option_type="CALL", data_fresh=True, paper_only=paper_only,
+            )
     else:
         trade = _select_single_leg_from_payload(
             orats_payload,

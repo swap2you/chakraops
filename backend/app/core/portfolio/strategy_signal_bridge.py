@@ -102,6 +102,8 @@ class SnapshotCommitment:
     symbol: str
     sector: str
     amount: Optional[float]
+    # N2: option contracts represented by this row (short-call rows); None = unknown
+    quantity: Optional[float] = None
 
 
 @dataclass
@@ -338,8 +340,12 @@ def broker_snapshot_to_account_snapshot(
                         symbol=sym,
                         sector=sectors.get(sym, "UNKNOWN"),
                         amount=0.0,
+                        # N2: record contracts so CC coverage can be derived from the snapshot
+                        quantity=qty if sym else None,
                     )
                 )
+                if not sym:
+                    issues.append(f"option_{idx}_short_call_missing_symbol")
 
     # P1-6: Pending orders count toward committed risk inside the $40K cap
     raw_orders = getattr(broker_snap, "equity_orders", None)
@@ -477,6 +483,7 @@ def load_broker_snapshot(
                 symbol=str(c.get("symbol") or ""),
                 sector=str(c.get("sector") or ""),
                 amount=amount,
+                quantity=_num(c.get("quantity")),
             )
         )
     hr = data.get("holdings_reconciled")
@@ -532,6 +539,56 @@ def snapshot_to_capital_state(
             regime=regime,
         ),
     )
+
+
+_SHORT_CALL_STRATEGY_IDS = frozenset(
+    {"cc_overlay", "covered_call_overlay", "cc", "covered_call", "cc_repair", "short_call", "existing_short_call"}
+)
+
+CODE_CONTRACT_SYMBOL_MISMATCH = "ORATS_CONTRACT_SYMBOL_MISMATCH"
+CODE_CONTRACT_STRATEGY_MISMATCH = "ORATS_CONTRACT_STRATEGY_MISMATCH"
+CODE_CC_SHORT_CALLS_UNKNOWN = "CC_EXISTING_SHORT_CALLS_UNKNOWN"
+CODE_CC_BASIS_UNKNOWN = "CC_COST_BASIS_UNKNOWN"
+CODE_CC_CONTRACT_STRIKE_INVALID = "CC_CONTRACT_STRIKE_INVALID"
+CODE_CC_BELOW_BASIS = "CC_STRIKE_BELOW_COST_BASIS"
+CODE_CC_CONTRACT_QTY_UNCOVERED = "CC_CONTRACT_QTY_EXCEEDS_UNCOVERED"
+
+
+def _canon_strategy(value: Any) -> Optional[str]:
+    raw = str(value or "").strip().lower()
+    if not raw:
+        return None
+    return reg.normalize_strategy_id(raw)
+
+
+def reconciled_short_call_contracts(snapshot: Optional[BrokerAccountSnapshot], symbol: Any) -> Optional[int]:
+    # N2: count existing short-call contracts on symbol from reconciled commitments.
+    # Returns 0 only when the snapshot is reconciled, its ledger is valid, and no
+    # short-call row exists for the symbol. Returns None (unknown) otherwise.
+    sym = str(symbol or "").strip().upper()
+    if snapshot is None or not sym:
+        return None
+    if snapshot.holdings_reconciled is not True or not snapshot.commitments_valid:
+        return None
+    if not isinstance(snapshot.commitments, list):
+        return None
+    total = 0
+    for c in snapshot.commitments:
+        if not isinstance(c, SnapshotCommitment):
+            return None
+        sid = str(c.strategy_id or "").strip().lower()
+        if sid not in _SHORT_CALL_STRATEGY_IDS:
+            continue
+        c_sym = str(c.symbol or "").strip().upper()
+        if not c_sym:
+            return None
+        if c_sym != sym:
+            continue
+        q = _num(c.quantity)
+        if q is None or q < 0.0 or q != int(q):
+            return None
+        total += int(q)
+    return total
 
 
 @dataclass
@@ -714,7 +771,86 @@ def evaluate_bridged_signal(
             allowed = False
             codes.extend(c for c in lot_chk.reason_codes if c not in codes)
 
-    signal_input_copy = replace(signal_input, strategy_id=registry_id, regime=eff_regime)
+    # N3: bind the selected contract to this signal (symbol + canonical strategy)
+    if selected_contract is not None:
+        sig_sym = str(signal_input.symbol or "").strip().upper()
+        con_sym = str(getattr(selected_contract, "symbol", "") or "").strip().upper()
+        if not sig_sym or not con_sym or sig_sym != con_sym:
+            allowed = False
+            if CODE_CONTRACT_SYMBOL_MISMATCH not in codes:
+                codes.append(CODE_CONTRACT_SYMBOL_MISMATCH)
+        con_strat = _canon_strategy(getattr(selected_contract, "strategy_id", None))
+        track_strat = _canon_strategy(strategy_track05_id)
+        inp_strat = _canon_strategy(getattr(signal_input, "strategy_id", None))
+        if (
+            con_strat is None
+            or track_strat is None
+            or con_strat != track_strat
+            or (inp_strat is not None and inp_strat != con_strat)
+        ):
+            allowed = False
+            if CODE_CONTRACT_STRATEGY_MISMATCH not in codes:
+                codes.append(CODE_CONTRACT_STRATEGY_MISMATCH)
+
+    # N1 + N2: covered-call entries are bound to the CONTRACT strike and reconciled short calls
+    cc_existing_short_calls = signal_input.existing_short_calls
+    is_cc_entry = (
+        _canon_strategy(strategy_track05_id) == reg.STRATEGY_COVERED_CALL_OVERLAY
+        and str(signal_input.position_state or "").strip().upper() == "OPEN_SHARES"
+    )
+    if is_cc_entry:
+        derived_sc = reconciled_short_call_contracts(snap, signal_input.symbol)
+        inp_sc = signal_input.existing_short_calls
+        inp_sc_num = _num(inp_sc)
+        if inp_sc is not None and (inp_sc_num is None or inp_sc_num < 0.0 or inp_sc_num != int(inp_sc_num)):
+            cc_existing_short_calls = None
+        elif derived_sc is None:
+            cc_existing_short_calls = None
+        elif inp_sc is None:
+            cc_existing_short_calls = derived_sc
+        else:
+            # never trust an input that understates the broker's short calls
+            cc_existing_short_calls = max(int(inp_sc_num), derived_sc)
+        if cc_existing_short_calls is None:
+            allowed = False
+            if CODE_CC_SHORT_CALLS_UNKNOWN not in codes:
+                codes.append(CODE_CC_SHORT_CALLS_UNKNOWN)
+
+        basis = _num(signal_input.cost_basis)
+        if basis is None or basis <= 0.0:
+            allowed = False
+            if CODE_CC_BASIS_UNKNOWN not in codes:
+                codes.append(CODE_CC_BASIS_UNKNOWN)
+        if selected_contract is not None:
+            c_strike = _num(getattr(selected_contract, "short_strike", None))
+            if c_strike is None or c_strike <= 0.0:
+                allowed = False
+                if CODE_CC_CONTRACT_STRIKE_INVALID not in codes:
+                    codes.append(CODE_CC_CONTRACT_STRIKE_INVALID)
+            elif basis is not None and basis > 0.0 and c_strike < basis:
+                allowed = False
+                if CODE_CC_BELOW_BASIS not in codes:
+                    codes.append(CODE_CC_BELOW_BASIS)
+            hs_num = _num(signal_input.held_shares)
+            c_qty = _num(getattr(selected_contract, "quantity", None))
+            if (
+                hs_num is not None
+                and cc_existing_short_calls is not None
+                and c_qty is not None
+                and c_qty > 0
+            ):
+                uncovered_contracts = (int(hs_num) - int(cc_existing_short_calls) * 100) // 100
+                if c_qty > uncovered_contracts:
+                    allowed = False
+                    if CODE_CC_CONTRACT_QTY_UNCOVERED not in codes:
+                        codes.append(CODE_CC_CONTRACT_QTY_UNCOVERED)
+
+    signal_input_copy = replace(
+        signal_input,
+        strategy_id=registry_id,
+        regime=eff_regime,
+        existing_short_calls=cc_existing_short_calls,
+    )
     signal = evaluate_signal(signal_input_copy, gates_allowed=allowed, gate_reason_codes=codes)
     return BridgedSignal(
         signal=signal,

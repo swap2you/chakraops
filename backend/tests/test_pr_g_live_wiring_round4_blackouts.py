@@ -311,7 +311,11 @@ def test_csp_selector_fresh_populates_whatsapp_ticket_no_na():
     contract = select_csp_contract(
         "AAPL",
         200.0,
-        orats_payload=_fresh_orats_rows("AAPL"),
+        # N3: injected runner trade (AAPL 185 put) must be listed in the verified payload
+        orats_payload={
+            "data": _fresh_orats_rows("AAPL")["data"]
+            + [dict(_fresh_orats_rows("AAPL")["data"][0], strike=185.0, putDelta=-0.22, putBidPrice=2.40, putAskPrice=2.60)]
+        },
         as_of_date=date(2026, 12, 28),
         vix=17.0,
         max_collateral=20_000.0,
@@ -367,8 +371,13 @@ def test_cc_selector_enforces_cost_basis_and_repair_window():
             selected_trade={"symbol": sym, "exp": "2027-01-22", "strike": 195.0, "abs_delta": 0.18, "bid": 1.80, "ask": 2.00},
         )
     blocked = select_cc_contract(
-        "AAPL", 190.0, held_shares=200, cost_basis=200.0, is_repair=True,
-        orats_payload=_fresh_orats_rows("AAPL"), now_utc=NOW_UTC, stage2_runner=_fake_cc,
+        "AAPL", 190.0, held_shares=200, existing_short_call_contracts=0, cost_basis=200.0, is_repair=True,
+        # N3: injected runner trade (AAPL 195 call) must be listed in the verified payload
+        orats_payload={
+            "data": _fresh_orats_rows("AAPL")["data"]
+            + [dict(_fresh_orats_rows("AAPL")["data"][0], expirDate="2027-01-22", strike=195.0)]
+        },
+        now_utc=NOW_UTC, stage2_runner=_fake_cc,
     )
     assert blocked.available is False and CODE_CC_BELOW_COST_BASIS in blocked.reason_codes
 
@@ -603,7 +612,7 @@ def test_bugfix1_cc_overlay_entry_path_with_open_shares():
 
     # OPEN_SHARES now fires dedicated CC_INCOME_SETUP instead of falling into share-ADD
     open_cc = evaluate_signal(
-        _mtf_input(strategy_id="cc_overlay", position_state="OPEN_SHARES", rsi=58.0, held_shares=200, cost_basis=190.0, proposed_strike=210.0),
+        _mtf_input(strategy_id="cc_overlay", position_state="OPEN_SHARES", rsi=58.0, held_shares=200, existing_short_calls=0, cost_basis=190.0, proposed_strike=210.0),
         gates_allowed=True,
     )
     assert open_cc.action == "BUY" and "CC_INCOME_SETUP" in open_cc.reason_codes

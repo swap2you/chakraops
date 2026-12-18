@@ -201,7 +201,8 @@ def score_texture_0_100(
             floor_reasons.append(CODE_FLOOR_RISK_OFF)
         # P1-5: Fail closed when held_shares is None/invalid/<100 or uncovered shares < 100
         hs_num = _num(held_shares)
-        esc_num = _num(existing_short_calls) if existing_short_calls is not None else 0.0
+        # N2: omitted/unknown existing short calls are NEVER assumed to be 0 (no naked calls)
+        esc_num = _num(existing_short_calls) if existing_short_calls is not None else None
         if hs_num is None or hs_num < 100 or hs_num != int(hs_num):
             floor_reasons.append(CODE_FLOOR_CC_SHARES)
         elif esc_num is None or esc_num < 0 or esc_num != int(esc_num):

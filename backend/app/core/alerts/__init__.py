@@ -14,6 +14,18 @@ from app.core.alerts.models import (
     AlertType,
     Severity,
 )
+from app.core.alerts.reconcile_gate import (
+    EventClearanceInput,
+    GateBlockReason,
+    MarketRegimeInput,
+    OptionLiquidityInput,
+    ReconcileGateConfig,
+    ReconcileGateResult,
+    SignalAlertCandidate,
+    evaluate_reconcile_gate,
+    format_alert_card,
+    gate_results_to_rejection_summary,
+)
 
 __all__ = [
     "Alert",
@@ -22,4 +34,14 @@ __all__ = [
     "process_run_completed",
     "list_recent_alert_records",
     "get_alerting_status",
+    "EventClearanceInput",
+    "GateBlockReason",
+    "MarketRegimeInput",
+    "OptionLiquidityInput",
+    "ReconcileGateConfig",
+    "ReconcileGateResult",
+    "SignalAlertCandidate",
+    "evaluate_reconcile_gate",
+    "format_alert_card",
+    "gate_results_to_rejection_summary",
 ]

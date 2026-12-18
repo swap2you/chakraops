@@ -28,10 +28,17 @@ def _code_to_stage(code: str) -> str:
             return "SELECTION"  # no signals selected is selection funnel
         return "REGIME"
     # ENVIRONMENT: earnings, macro, session, data completeness
-    if c in ("EARNINGS_WINDOW", "MACRO_EVENT_WINDOW", "SHORT_SESSION", "INSUFFICIENT_TRADING_DAYS", "DATA_INCOMPLETE"):
+    if c in (
+        "EARNINGS_WINDOW", "EX_DIVIDEND_WINDOW", "EVENT_CLEARANCE_UNVERIFIED", "EVENT_TRAP_BLOCKED",
+        "MACRO_EVENT_WINDOW", "SHORT_SESSION", "INSUFFICIENT_TRADING_DAYS", "DATA_INCOMPLETE",
+    ):
         return "ENVIRONMENT"
     # PORTFOLIO: caps
-    if c in ("MAX_POSITIONS", "RISK_BUDGET", "SECTOR_CAP", "DELTA_EXPOSURE"):
+    if c in (
+        "MAX_POSITIONS", "RISK_BUDGET", "SECTOR_CAP", "DELTA_EXPOSURE",
+        "RECONCILE_MISSING", "RECONCILE_SCHEMA_INVALID", "RECONCILE_STALE",
+        "RECONCILE_NOT_OK", "RECONCILE_COLLATERAL_UNVERIFIED",
+    ):
         return "PORTFOLIO"
     # SELECTION: context gating, confidence, generation exclusions
     if c in (
@@ -46,7 +53,10 @@ def _code_to_stage(code: str) -> str:
         "REJECTED_DUE_TO_DELTA",
     ):
         return "SELECTION"
-    if c in ("REGIME_RISK_OFF", "REGIME_CONFLICT", "NOT_EVALUATED", "EVALUATION_ERROR"):
+    if c in (
+        "REGIME_RISK_OFF", "REGIME_UNKNOWN", "REGIME_VIX_UNVERIFIED", "REGIME_VIX_BACKWARDATION",
+        "REGIME_CONFLICT", "NOT_EVALUATED", "EVALUATION_ERROR",
+    ):
         return "REGIME"
     if c in ("EARNINGS_BLOCK",):
         return "ENVIRONMENT"

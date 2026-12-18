@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: MIT
 """Live market data adapter (Phase 8.2/8.3).
 
-Selects provider: ThetaTerminalHttp -> YFinance -> SnapshotOnly.
+Selects provider: ThetaTerminalHttp, then the optional yfinance fallback only
+when theta.fallback_enabled is explicitly true, then SnapshotOnly.
 Records active provider in LiveMarketData.data_source and errors list.
 """
 
@@ -35,21 +36,38 @@ def _contract_key(symbol: str, strike: float, expiry: str, option_type: str) -> 
     return f"{symbol}|{strike}|{expiry}|{option_type}"
 
 
+def _theta_fallback_enabled() -> bool:
+    """True only when theta fallback is explicitly enabled. Unreadable config stays off."""
+    try:
+        from app.core.settings import is_fallback_enabled
+
+        return is_fallback_enabled() is True
+    except Exception:
+        logger.warning("Theta fallback flag unreadable; staying off")
+        return False
+
+
 def _select_provider(out_dir: Optional[Path] = None) -> tuple[object, str]:
-    """Select first healthy provider: ThetaTerminal -> YFinance -> SnapshotOnly. Returns (provider, data_source_name)."""
-    from app.market.providers import ThetaTerminalHttpProvider, YFinanceProvider, SnapshotOnlyProvider
+    """Select ThetaTerminal, then yfinance only if fallback is explicitly on, else SnapshotOnly."""
+    from app.market.providers import ThetaTerminalHttpProvider, SnapshotOnlyProvider
+
     theta = ThetaTerminalHttpProvider()
     ok, detail = theta.health_check()
     if ok:
         return theta, "ThetaTerminal"
     logger.info("ThetaTerminal not used: %s", detail)
-    try:
-        yf = YFinanceProvider()
-        ok, detail = yf.health_check()
-        if ok:
-            return yf, "yfinance (stocks-only)"
-    except Exception as e:
-        logger.info("YFinance not used: %s", e)
+    if _theta_fallback_enabled():
+        try:
+            from app.market.providers import YFinanceProvider
+
+            yf = YFinanceProvider()
+            ok, detail = yf.health_check()
+            if ok:
+                return yf, "yfinance (stocks-only)"
+        except Exception as e:
+            logger.info("YFinance not used: %s", e)
+    else:
+        logger.info("Theta fallback is disabled; yfinance will not be used")
     snap = SnapshotOnlyProvider(out_dir=out_dir)
     snap.health_check()
     return snap, "SNAPSHOT ONLY (market closed / provider down)"
@@ -59,7 +77,7 @@ def fetch_live_market_data(
     symbols: List[str],
     out_dir: Optional[Path] = None,
 ) -> LiveMarketData:
-    """Fetch live market data. Provider order: ThetaTerminal -> YFinance -> SnapshotOnly."""
+    """Fetch live market data. YFinance is used only when theta fallback is explicitly enabled."""
     now_utc = datetime.now(timezone.utc).isoformat()
     symbols = [s for s in symbols if s and isinstance(s, str)]
     provider, data_source = _select_provider(out_dir)

@@ -13,11 +13,12 @@ orats:
   # Request timeout in seconds (used by ORATS client)
   timeout: 30.0
 
-# Legacy theta block (optional; not used for options)
+# Legacy theta block (optional; not used for options).
+# fallback_enabled is fail-closed: yfinance is not consulted unless this is explicitly true.
 theta:
   base_url: "http://127.0.0.1:25503/v3"
   timeout: 10.0
-  fallback_enabled: true
+  fallback_enabled: false
   endpoint: "quote_bulk"
   strike_limit: 30
 

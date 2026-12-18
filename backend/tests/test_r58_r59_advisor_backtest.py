@@ -36,8 +36,10 @@ def test_goal_plan_never_writes():
 
 
 def test_orats_backtest_probe_missing_token(monkeypatch):
+    monkeypatch.setattr("app.core.config.orats_secrets.ORATS_API_TOKEN", None)
     monkeypatch.delenv("ORATS_TOKEN", raising=False)
     monkeypatch.delenv("ORATS_API_TOKEN", raising=False)
+    monkeypatch.delenv("ORATS_API_KEY", raising=False)
     out = probe_orats_backtest_api()
     assert out["entitled"] is False
     assert out["code"] == "ORATS_BACKTEST_TOKEN_MISSING"
@@ -54,7 +56,9 @@ def test_orats_backtest_probe_403(monkeypatch):
         def close(self):
             return None
 
-    monkeypatch.setenv("ORATS_TOKEN", "dummy")
+    monkeypatch.setattr("app.core.config.orats_secrets.ORATS_API_TOKEN", None)
+    monkeypatch.delenv("ORATS_API_KEY", raising=False)
+    monkeypatch.setenv("ORATS_API_TOKEN", "dummy")
     out = probe_orats_backtest_api(client=_Client())
     assert out["entitled"] is False
     assert out["code"] == "ORATS_BACKTEST_ENTITLEMENT_GAP"

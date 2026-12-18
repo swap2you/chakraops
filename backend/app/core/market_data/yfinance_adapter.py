@@ -1,9 +1,11 @@
 # Copyright 2026 ChakraOps
 # SPDX-License-Identifier: MIT
-"""YFinance adapter for MarketDataProvider interface.
+"""Deprecated optional YFinance adapter for MarketDataProvider.
 
-This module provides an adapter that wraps YFinanceProvider (PriceProvider)
-to implement the MarketDataProvider interface.
+Importing this module does not import or require yfinance. The package is
+intentionally excluded from backend/requirements.txt. ORATS is the sole
+options-data authority. Instantiating the adapter raises ImportError when
+yfinance is not installed.
 """
 
 from __future__ import annotations
@@ -15,7 +17,6 @@ from typing import List, Optional
 import pandas as pd
 
 from app.core.market_data.provider import MarketDataProvider, OptionContract
-from app.data.yfinance_provider import YFinanceProvider
 
 logger = logging.getLogger(__name__)
 
@@ -29,7 +30,10 @@ class YFinanceMarketDataAdapter(MarketDataProvider):
     """
     
     def __init__(self) -> None:
-        """Initialize YFinance adapter."""
+        """Initialize YFinance adapter. Fails clearly when yfinance is not installed."""
+        from app.data.yfinance_provider import YFinanceProvider, guard_yfinance_optional
+
+        guard_yfinance_optional()
         self.price_provider = YFinanceProvider()
         logger.info("YFinanceMarketDataAdapter: Initialized")
     

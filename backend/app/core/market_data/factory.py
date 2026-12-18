@@ -2,13 +2,16 @@
 # SPDX-License-Identifier: MIT
 """Market data provider factory.
 
-This module provides a factory function to get the configured market data provider.
+The only built-in provider is the deprecated optional YFinance adapter.
+Importing this module does not import or require yfinance, and yfinance is
+intentionally excluded from backend/requirements.txt. ORATS is the sole
+options-data authority. ``get_market_data_provider()`` raises ImportError
+only when that optional adapter is explicitly requested and yfinance is absent.
 """
 
 from __future__ import annotations
 
 import logging
-from typing import Optional
 
 from app.core.market_data.provider import MarketDataProvider
 
@@ -16,20 +19,27 @@ logger = logging.getLogger(__name__)
 
 
 def get_market_data_provider() -> MarketDataProvider:
-    """Get configured market data provider. Uses YFinance (no ThetaData dependency)."""
+    """Return the deprecated optional YFinance adapter.
+
+    Does not import yfinance until called. A missing optional dependency raises
+    ImportError instead of substituting another market-data provider.
+    """
+    from app.data.yfinance_provider import YFINANCE_MISSING_MSG, guard_yfinance_optional
+
     try:
+        guard_yfinance_optional()
         from app.core.market_data.yfinance_adapter import YFinanceMarketDataAdapter
+
         provider = YFinanceMarketDataAdapter()
-        logger.info("MarketDataProvider: Using YFinanceMarketDataAdapter")
-        return provider
     except ImportError as e:
         logger.warning("MarketDataProvider: YFinance adapter not available: %s", e)
+        raise ImportError(YFINANCE_MISSING_MSG) from e
     except Exception as e:
         logger.warning("MarketDataProvider: Failed to initialize YFinance adapter: %s", e)
+        raise
 
-    raise ValueError(
-        "No market data provider available. Install yfinance: pip install yfinance"
-    )
+    logger.info("MarketDataProvider: Using YFinanceMarketDataAdapter")
+    return provider
 
 
 __all__ = ["get_market_data_provider"]

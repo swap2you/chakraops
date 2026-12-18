@@ -66,6 +66,27 @@ def _compute_rsi14(df: "Any") -> Optional[float]:
     return rsi
 
 
+def _orats_daily_frame(symbol: str, lookback: int) -> Any:
+    """Return ORATS daily bars as a DataFrame, or None when ORATS data is unavailable."""
+    try:
+        from app.core.eligibility.providers.orats_daily_provider import OratsDailyProvider
+
+        rows = OratsDailyProvider().get_daily(symbol, lookback=lookback)
+    except Exception as e:
+        logger.debug("[EOD_SNAPSHOT] %s: ORATS daily unavailable: %s", symbol, e)
+        return None
+    if not rows:
+        return None
+    import pandas as pd
+
+    frame = pd.DataFrame(rows)
+    if "ts" in frame.columns and "date" not in frame.columns:
+        frame = frame.rename(columns={"ts": "date"})
+    if not {"high", "low", "close"}.issubset(frame.columns):
+        return None
+    return frame
+
+
 def get_eod_snapshot(
     symbol: str,
     daily_provider: Optional[Callable[[str, int], Any]] = None,
@@ -73,7 +94,8 @@ def get_eod_snapshot(
     """
     Build EOD snapshot for symbol: close, EMA50, EMA20, ATR14, RSI.
     daily_provider(symbol, lookback) -> DataFrame with columns date, open, high, low, close, volume.
-    Default: use YFinanceMarketDataAdapter.get_daily if available.
+    Default: ORATS daily bars when they are available. The deprecated yfinance
+    adapter is used only when ORATS does not return usable bars.
     """
     lookback = 120  # enough for EMA50 + ATR/RSI 14
     snapshot = EODSnapshot()
@@ -83,9 +105,12 @@ def get_eod_snapshot(
         if daily_provider is not None:
             df = daily_provider(symbol, lookback)
         else:
-            from app.core.market_data.yfinance_adapter import YFinanceMarketDataAdapter
-            adapter = YFinanceMarketDataAdapter()
-            df = adapter.get_daily(symbol, lookback=lookback)
+            df = _orats_daily_frame(symbol, lookback)
+            if df is None or getattr(df, "empty", True):
+                from app.core.market_data.yfinance_adapter import YFinanceMarketDataAdapter
+
+                adapter = YFinanceMarketDataAdapter()
+                df = adapter.get_daily(symbol, lookback=lookback)
     except Exception as e:
         logger.debug("[EOD_SNAPSHOT] %s: fetch failed: %s", symbol, e)
         return snapshot

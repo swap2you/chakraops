@@ -10,10 +10,12 @@ use app.core.orats or app.core.options.orats_chain_pipeline and remove this modu
 
 from __future__ import annotations
 
-import os
+import logging
 from typing import Any, Dict, List, Optional
 
 import requests
+
+logger = logging.getLogger(__name__)
 
 
 class OratsClient:
@@ -28,14 +30,22 @@ class OratsClient:
         Parameters
         ----------
         api_key:
-            ORATS API key. If not provided, uses ``ORATS_API_KEY`` from the environment.
+            ORATS API key. When omitted or whitespace-only, the canonical token
+            is used (``ORATS_API_TOKEN``, then ``ORATS_API_KEY``).
         session:
             Optional ``requests.Session`` for connection reuse/testing.
         """
-        self.api_key = api_key or os.getenv("ORATS_API_KEY")
+        explicit = api_key.strip() if isinstance(api_key, str) else None
+        if explicit:
+            self.api_key = explicit
+        else:
+            from app.core.config.orats_secrets import get_orats_token
+
+            self.api_key = get_orats_token()
         if not self.api_key:
             raise ValueError(
-                "ORATS_API_KEY is not set. Please set it in your environment."
+                "ORATS_API_TOKEN is not set. Configure ORATS_API_TOKEN "
+                "(ORATS_API_KEY is accepted as an alias)."
             )
         self.session = session or requests.Session()
         self.base_url = "https://api.orats.com/datav2"
@@ -75,7 +85,12 @@ class OratsClient:
         try:
             response = self.session.get(url, headers=headers, timeout=15)
         except requests.RequestException as exc:
-            raise ValueError(f"ORATS API request failed: {exc}") from exc
+            from app.core.security.redact import redact_secrets
+
+            safe = redact_secrets(exc)
+            logger.warning("ORATS API request failed: %s", safe)
+            # Drop the token-bearing cause chain. Authorization lives on the request.
+            raise ValueError(f"ORATS API request failed: {safe}") from None
 
         # Handle HTTP status codes
         if response.status_code == 401:
@@ -87,7 +102,9 @@ class OratsClient:
                 "ORATS API error: Rate limit exceeded. Please wait before retrying."
             )
         elif response.status_code != 200:
-            error_text = response.text[:200] if response.text else "Unknown error"
+            from app.core.security.redact import redact_secrets
+
+            error_text = redact_secrets((response.text or "")[:200]) or "Unknown error"
             raise ValueError(
                 f"ORATS API error {response.status_code}: {error_text}"
             )
@@ -100,7 +117,9 @@ class OratsClient:
 
         # Check for error in response payload
         if "error" in payload:
-            error_msg = payload.get("error") or "Unknown error"
+            from app.core.security.redact import redact_secrets
+
+            error_msg = redact_secrets(payload.get("error") or "Unknown error")
             raise ValueError(f"ORATS API error: {error_msg}")
         
         # Extract chain data

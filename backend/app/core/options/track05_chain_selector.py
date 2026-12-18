@@ -2,16 +2,16 @@
 # SPDX-License-Identifier: MIT
 """PR G: Live ORATS chain selector + freshness guard + XSP multi-leg spread/condor selector.
 
-Wires existing modules:
-- app.core.orats.orats_freshness (fail-closed staleness guard)
-- app.core.orats.orats_client.get_orats_live_strikes
-- app.core.options.v2.csp_chain_v2.run_csp_stage2_v2
-- app.core.options.v2.cc_chain_v2.run_cc_stage2_v2
-- app.core.decision_engine.round4_rules.get_round4_entry_window
-
-Adds multi-leg XSP Bull Put Credit Spread (xsp_bpcs) and XSP Iron Condor (xsp_iron_condor)
-selection with real short/long strikes, net credit, width, max loss, DTE, and delta.
-XSP strategies remain paper_only=True until XSP permissions are explicitly verified.
+Hardened fail-closed invariants (NOR-5 fixes):
+- P1-2: CSP & CC select directly from the exact freshness-verified ORATS payload
+  (never an unchecked second HTTP fetch).
+- P1-3: Crossed, zero, negative, NaN, or missing bid/ask quotes are rejected (no
+  credit_estimate fallback). Missing/past/out-of-window expiries and out-of-band
+  deltas are strictly rejected.
+- P1-4: XSP BPCS & Iron Condor reject net_credit >= width and non-positive max_loss.
+- P1-5: CC selector defaults held_shares=None (fails closed), deducts existing short
+  calls for uncovered-share coverage, and requires verified positive cost_basis.
+- P2-10: NaN / non-positive max_collateral fails closed.
 """
 
 from __future__ import annotations
@@ -22,15 +22,15 @@ from datetime import date, datetime, timezone
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from app.core.decision_engine.round4_rules import (
+    CODE_DELTA_OUT_OF_BAND,
+    CODE_DTE_OUT_OF_WINDOW,
     ROUND4_XSP_MIN_CREDIT_PCT_OF_WIDTH,
     ROUND4_XSP_SPREAD_WIDTH,
     get_round4_entry_window,
     normalize_round4_strategy,
 )
 from app.core.options.v2.cc_chain_v2 import Stage2V2Result as CcStage2Result
-from app.core.options.v2.cc_chain_v2 import run_cc_stage2_v2
 from app.core.options.v2.csp_chain_v2 import Stage2V2Result as CspStage2Result
-from app.core.options.v2.csp_chain_v2 import run_csp_stage2_v2
 from app.core.orats.orats_client import OratsUnavailableError, get_orats_live_strikes
 from app.core.orats.orats_freshness import (
     CODE_FUTURE,
@@ -49,9 +49,14 @@ DEFAULT_MAX_SPREAD_PCT = 0.20
 CODE_ORATS_STALE_OR_INVALID = "ORATS_CHAIN_STALE_OR_INVALID"
 CODE_ORATS_UNAVAILABLE = "ORATS_CHAIN_UNAVAILABLE"
 CODE_NO_QUALIFYING_CONTRACT = "NO_QUALIFYING_OPTION_CONTRACT"
+CODE_QUOTE_INVALID = "ORATS_QUOTE_INVALID"
 CODE_CC_BELOW_COST_BASIS = "CC_STRIKE_BELOW_COST_BASIS"
+CODE_CC_BASIS_UNKNOWN = "CC_COST_BASIS_UNKNOWN"
+CODE_CC_SHARES_REQUIRED = "CC_REQUIRES_100_SHARES"
+CODE_CC_UNCOVERED_INSUFFICIENT = "CC_INSUFFICIENT_UNCOVERED_SHARES"
 CODE_XSP_SPREAD_UNAVAILABLE = "XSP_SPREAD_NO_QUALIFYING_LEGS"
 CODE_XSP_CONDOR_UNAVAILABLE = "XSP_IRON_CONDOR_NO_QUALIFYING_LEGS"
+CODE_COLLATERAL_INVALID = "INSUFFICIENT_COLLATERAL_FOR_1_CONTRACT"
 
 check_live_orats_freshness = check_orats_freshness
 
@@ -79,19 +84,35 @@ def _parse_exp_date(val: Any) -> Optional[date]:
     return None
 
 
-def _mid_price(bid: Optional[float], ask: Optional[float]) -> Optional[float]:
+def _mid_price(bid: Any, ask: Any) -> Optional[float]:
+    """Return finite mid only when bid > 0, ask > 0, and ask >= bid (never crossed)."""
     b = _num(bid)
     a = _num(ask)
-    if b is None or a is None or b <= 0 or a <= 0 or a < b:
+    if b is None or a is None or b <= 0.0 or a <= 0.0 or a < b:
         return None
     return round((b + a) / 2.0, 2)
 
 
 def _spread_pct(bid: float, ask: float) -> float:
+    if bid <= 0.0 or ask < bid:
+        return 999.0
     mid = (bid + ask) / 2.0
-    if mid <= 0:
-        return 1.0
+    if mid <= 0.0:
+        return 999.0
     return (ask - bid) / mid
+
+
+def _compute_qty(per_contract_risk: float, max_collateral: Any) -> Optional[int]:
+    """Return contract qty; None if max_collateral is invalid (NaN/neg/zero) or insufficient."""
+    if per_contract_risk <= 0.0:
+        return None
+    if max_collateral is None:
+        return 1
+    mc = _num(max_collateral)
+    if mc is None or mc <= 0.0:
+        return None
+    qty = int(mc // per_contract_risk)
+    return qty if qty >= 1 else None
 
 
 def validate_orats_payload_freshness(
@@ -105,7 +126,7 @@ def validate_orats_payload_freshness(
     """Fail-closed freshness check over an ORATS chain/strikes payload."""
     if freshness_override is not None:
         return freshness_override
-    sym = ticker.strip().upper()
+    sym = str(ticker or "").strip().upper()
     res = OratsFreshnessResult(fresh=False, ticker=sym, max_age_sec=max_age_sec, token_present=True)
     rows = payload.get("data") if isinstance(payload, Mapping) else payload
     if not isinstance(rows, list) or not rows or not all(isinstance(r, Mapping) for r in rows):
@@ -176,13 +197,15 @@ class SelectedOptionContract:
         return d
 
 
-def _stale_contract(
+def _fail_contract(
     symbol: str,
     strategy_id: str,
     freshness: Optional[OratsFreshnessResult],
     extra_codes: Sequence[str],
     *,
     instrument: str = "option",
+    option_type: Optional[str] = None,
+    data_fresh: bool = False,
     paper_only: bool = True,
 ) -> SelectedOptionContract:
     codes = list(extra_codes)
@@ -191,235 +214,16 @@ def _stale_contract(
             if c not in codes:
                 codes.append(c)
     return SelectedOptionContract(
-        symbol=symbol.upper(),
+        symbol=str(symbol or "").upper(),
         strategy_id=strategy_id,
         available=False,
         instrument=instrument,
-        data_fresh=False,
+        option_type=option_type,
+        data_fresh=data_fresh,
         data_timestamp_utc=freshness.data_timestamp_utc if freshness else None,
         paper_only=paper_only,
         reason_codes=codes,
         freshness=freshness,
-    )
-
-
-def select_csp_contract(
-    symbol: str,
-    spot: float,
-    *,
-    orats_payload: Any = None,
-    as_of_date: Optional[date] = None,
-    vix: Optional[float] = None,
-    regime: Optional[str] = None,
-    max_collateral: Optional[float] = None,
-    max_age_sec: float = MAX_AGE_INTRADAY_SEC,
-    now_utc: Optional[datetime] = None,
-    stage2_runner: Optional[Callable[..., CspStage2Result]] = None,
-    paper_only: bool = True,
-) -> SelectedOptionContract:
-    """Select a Round-4-compliant CSP via run_csp_stage2_v2 after ORATS freshness guard."""
-    sym = symbol.strip().upper()
-    if orats_payload is None:
-        try:
-            orats_payload = get_orats_live_strikes(sym)
-        except OratsUnavailableError:
-            return _stale_contract(sym, "wheel_csp", None, [CODE_ORATS_UNAVAILABLE], paper_only=paper_only)
-
-    fresh = validate_orats_payload_freshness(orats_payload, ticker=sym, max_age_sec=max_age_sec, now_utc=now_utc)
-    if not fresh.fresh:
-        return _stale_contract(sym, "wheel_csp", fresh, [CODE_ORATS_STALE_OR_INVALID], paper_only=paper_only)
-
-    win = get_round4_entry_window("wheel_csp", vix=vix, regime=regime)
-    assert win is not None
-    runner = stage2_runner or run_csp_stage2_v2
-    res = runner(
-        sym,
-        spot,
-        dte_min=win.dte_min,
-        dte_max=win.dte_max,
-        delta_lo=win.delta_lo,
-        delta_hi=win.delta_hi,
-    )
-    trade = res.selected_trade if (res and res.success and res.selected_trade) else None
-    if not trade:
-        return SelectedOptionContract(
-            symbol=sym,
-            strategy_id="wheel_csp",
-            available=False,
-            instrument="option",
-            option_type="PUT",
-            data_fresh=True,
-            data_timestamp_utc=fresh.data_timestamp_utc,
-            paper_only=paper_only,
-            reason_codes=[CODE_NO_QUALIFYING_CONTRACT],
-            freshness=fresh,
-        )
-
-    strike = _num(trade.get("strike"))
-    limit_px = _mid_price(trade.get("bid"), trade.get("ask")) or _num(trade.get("credit_estimate"))
-    exp_str = str(trade.get("exp") or "")[:10] or None
-    exp_d = _parse_exp_date(exp_str)
-    ref_d = as_of_date or (now_utc.date() if now_utc else date.today())
-    dte = (exp_d - ref_d).days if exp_d else None
-    if strike is None or strike <= 0 or limit_px is None or limit_px <= 0:
-        return _stale_contract(sym, "wheel_csp", fresh, [CODE_NO_QUALIFYING_CONTRACT], paper_only=paper_only)
-
-    per_contract_collateral = round(strike * 100.0, 2)
-    qty = 1
-    if max_collateral is not None and _num(max_collateral) is not None:
-        qty = max(0, int(float(max_collateral) // per_contract_collateral))
-    if qty <= 0:
-        return SelectedOptionContract(
-            symbol=sym,
-            strategy_id="wheel_csp",
-            available=False,
-            instrument="option",
-            option_type="PUT",
-            data_fresh=True,
-            data_timestamp_utc=fresh.data_timestamp_utc,
-            paper_only=paper_only,
-            reason_codes=["INSUFFICIENT_COLLATERAL_FOR_1_CONTRACT"],
-            freshness=fresh,
-        )
-
-    collateral = round(per_contract_collateral * qty, 2)
-    max_profit = round(limit_px * 100.0 * qty, 2)
-    max_loss = round(max(0.0, (strike - limit_px) * 100.0 * qty), 2)
-    return SelectedOptionContract(
-        symbol=sym,
-        strategy_id="wheel_csp",
-        available=True,
-        instrument="option",
-        option_type="PUT",
-        order_side="Sell to open",
-        expiration=exp_str,
-        dte=dte,
-        short_strike=round(strike, 2),
-        quantity=qty,
-        limit_price=round(limit_px, 2),
-        collateral=collateral,
-        max_loss=max_loss,
-        max_profit=max_profit,
-        short_delta=_num(trade.get("abs_delta")),
-        data_fresh=True,
-        data_timestamp_utc=fresh.data_timestamp_utc,
-        paper_only=paper_only,
-        freshness=fresh,
-    )
-
-
-def select_cc_contract(
-    symbol: str,
-    spot: float,
-    *,
-    held_shares: int = 100,
-    cost_basis: Optional[float] = None,
-    is_repair: bool = False,
-    orats_payload: Any = None,
-    as_of_date: Optional[date] = None,
-    vix: Optional[float] = None,
-    regime: Optional[str] = None,
-    max_age_sec: float = MAX_AGE_INTRADAY_SEC,
-    now_utc: Optional[datetime] = None,
-    stage2_runner: Optional[Callable[..., CcStage2Result]] = None,
-    paper_only: bool = True,
-) -> SelectedOptionContract:
-    """Select a Round-4-compliant CC via run_cc_stage2_v2 after ORATS freshness guard."""
-    sym = symbol.strip().upper()
-    qty = max(0, int(held_shares) // 100)
-    if qty <= 0:
-        return SelectedOptionContract(
-            symbol=sym,
-            strategy_id="cc_overlay",
-            available=False,
-            instrument="option",
-            option_type="CALL",
-            paper_only=paper_only,
-            reason_codes=["CC_REQUIRES_100_SHARES"],
-        )
-
-    if orats_payload is None:
-        try:
-            orats_payload = get_orats_live_strikes(sym)
-        except OratsUnavailableError:
-            return _stale_contract(sym, "cc_overlay", None, [CODE_ORATS_UNAVAILABLE], paper_only=paper_only)
-
-    fresh = validate_orats_payload_freshness(orats_payload, ticker=sym, max_age_sec=max_age_sec, now_utc=now_utc)
-    if not fresh.fresh:
-        return _stale_contract(sym, "cc_overlay", fresh, [CODE_ORATS_STALE_OR_INVALID], paper_only=paper_only)
-
-    win = get_round4_entry_window("cc_overlay", vix=vix, regime=regime, is_repair=is_repair)
-    assert win is not None
-    runner = stage2_runner or run_cc_stage2_v2
-    res = runner(
-        sym,
-        spot,
-        dte_min=win.dte_min,
-        dte_max=win.dte_max,
-        delta_lo=win.delta_lo,
-        delta_hi=win.delta_hi,
-    )
-    trade = res.selected_trade if (res and res.success and res.selected_trade) else None
-    if not trade:
-        return SelectedOptionContract(
-            symbol=sym,
-            strategy_id="cc_overlay",
-            available=False,
-            instrument="option",
-            option_type="CALL",
-            data_fresh=True,
-            data_timestamp_utc=fresh.data_timestamp_utc,
-            paper_only=paper_only,
-            reason_codes=[CODE_NO_QUALIFYING_CONTRACT],
-            freshness=fresh,
-        )
-
-    strike = _num(trade.get("strike"))
-    basis = _num(cost_basis)
-    if strike is None or strike <= 0:
-        return _stale_contract(sym, "cc_overlay", fresh, [CODE_NO_QUALIFYING_CONTRACT], paper_only=paper_only)
-    if basis is not None and strike < basis:
-        return SelectedOptionContract(
-            symbol=sym,
-            strategy_id="cc_overlay",
-            available=False,
-            instrument="option",
-            option_type="CALL",
-            data_fresh=True,
-            data_timestamp_utc=fresh.data_timestamp_utc,
-            paper_only=paper_only,
-            reason_codes=[CODE_CC_BELOW_COST_BASIS],
-            freshness=fresh,
-        )
-
-    limit_px = _mid_price(trade.get("bid"), trade.get("ask")) or _num(trade.get("credit_estimate"))
-    if limit_px is None or limit_px <= 0:
-        return _stale_contract(sym, "cc_overlay", fresh, [CODE_NO_QUALIFYING_CONTRACT], paper_only=paper_only)
-    exp_str = str(trade.get("exp") or "")[:10] or None
-    exp_d = _parse_exp_date(exp_str)
-    ref_d = as_of_date or (now_utc.date() if now_utc else date.today())
-    dte = (exp_d - ref_d).days if exp_d else None
-    max_profit = round(limit_px * 100.0 * qty, 2)
-    return SelectedOptionContract(
-        symbol=sym,
-        strategy_id="cc_overlay",
-        available=True,
-        instrument="option",
-        option_type="CALL",
-        order_side="Sell to open",
-        expiration=exp_str,
-        dte=dte,
-        short_strike=round(strike, 2),
-        quantity=qty,
-        limit_price=round(limit_px, 2),
-        collateral=0.0,
-        max_loss=0.0,
-        max_profit=max_profit,
-        short_delta=_num(trade.get("abs_delta")),
-        data_fresh=True,
-        data_timestamp_utc=fresh.data_timestamp_utc,
-        paper_only=paper_only,
-        freshness=fresh,
     )
 
 
@@ -448,6 +252,364 @@ def _row_call_delta(row: Mapping[str, Any]) -> Optional[float]:
     if d is not None and 0.0 <= d <= 1.0:
         return round(abs(d), 4)
     return None
+
+
+def _select_single_leg_from_payload(
+    payload: Any,
+    *,
+    option_type: str,
+    spot: float,
+    ref_date: date,
+    dte_min: int,
+    dte_max: int,
+    delta_lo: float,
+    delta_hi: float,
+    max_spread_pct: float = DEFAULT_MAX_SPREAD_PCT,
+    min_strike: Optional[float] = None,
+) -> Optional[Dict[str, Any]]:
+    """Select best OTM put/call directly from the freshness-verified ORATS payload (P1-2)."""
+    rows = _extract_chain_rows(payload)
+    best: Optional[Tuple[float, Dict[str, Any]]] = None
+    for r in rows:
+        exp_d = _parse_exp_date(r.get("expirDate") or r.get("exp"))
+        if exp_d is None:
+            continue
+        dte = (exp_d - ref_date).days
+        if not (dte_min <= dte <= dte_max):
+            continue
+        strike = _num(r.get("strike"))
+        if strike is None or strike <= 0.0:
+            continue
+        if option_type == "PUT":
+            if strike >= spot:
+                continue
+            d_abs = _row_put_delta(r)
+            bid = _num(r.get("putBidPrice") if "putBidPrice" in r else r.get("bid"))
+            ask = _num(r.get("putAskPrice") if "putAskPrice" in r else r.get("ask"))
+        else:
+            if strike <= spot:
+                continue
+            if min_strike is not None and strike < min_strike:
+                continue
+            d_abs = _row_call_delta(r)
+            bid = _num(r.get("callBidPrice") if "callBidPrice" in r else r.get("bid"))
+            ask = _num(r.get("callAskPrice") if "callAskPrice" in r else r.get("ask"))
+        if d_abs is None or not (delta_lo <= d_abs <= delta_hi):
+            continue
+        mid = _mid_price(bid, ask)
+        if mid is None or bid is None or ask is None:
+            continue
+        if _spread_pct(bid, ask) > max_spread_pct:
+            continue
+        score = mid - abs(d_abs - (delta_lo + delta_hi) / 2.0)
+        cand = {
+            "exp": exp_d.isoformat(),
+            "strike": round(strike, 2),
+            "abs_delta": round(d_abs, 4),
+            "bid": bid,
+            "ask": ask,
+        }
+        if best is None or score > best[0]:
+            best = (score, cand)
+    return best[1] if best is not None else None
+
+
+def _validate_single_leg_trade(
+    trade: Mapping[str, Any],
+    *,
+    ref_date: date,
+    dte_min: int,
+    dte_max: int,
+    delta_lo: float,
+    delta_hi: float,
+    max_spread_pct: float = DEFAULT_MAX_SPREAD_PCT,
+) -> Tuple[Optional[Dict[str, Any]], List[str]]:
+    """Strictly validate strike, bid/ask (no crossed/zero/NaN, no fallback), expiry/DTE, and delta (P1-3)."""
+    errors: List[str] = []
+    strike = _num(trade.get("strike"))
+    if strike is None or strike <= 0.0:
+        errors.append(CODE_QUOTE_INVALID)
+    bid = _num(trade.get("bid"))
+    ask = _num(trade.get("ask"))
+    mid = _mid_price(bid, ask)
+    if mid is None or bid is None or ask is None or _spread_pct(bid, ask) > max_spread_pct:
+        if CODE_QUOTE_INVALID not in errors:
+            errors.append(CODE_QUOTE_INVALID)
+    exp_d = _parse_exp_date(trade.get("exp"))
+    dte: Optional[int] = None
+    if exp_d is None:
+        errors.append(CODE_DTE_OUT_OF_WINDOW)
+    else:
+        dte = (exp_d - ref_date).days
+        if dte <= 0 or not (dte_min <= dte <= dte_max):
+            errors.append(CODE_DTE_OUT_OF_WINDOW)
+    d_abs = _num(trade.get("abs_delta"))
+    if d_abs is None or not (delta_lo <= abs(d_abs) <= delta_hi):
+        errors.append(CODE_DELTA_OUT_OF_BAND)
+    if errors:
+        return None, errors
+    assert strike is not None and mid is not None and exp_d is not None and dte is not None and d_abs is not None
+    return {
+        "strike": round(strike, 2),
+        "limit_price": mid,
+        "expiration": exp_d.isoformat(),
+        "dte": dte,
+        "short_delta": round(abs(d_abs), 4),
+    }, []
+
+
+def select_csp_contract(
+    symbol: str,
+    spot: float,
+    *,
+    orats_payload: Any = None,
+    as_of_date: Optional[date] = None,
+    vix: Optional[float] = None,
+    regime: Optional[str] = None,
+    max_collateral: Optional[float] = None,
+    max_spread_pct: float = DEFAULT_MAX_SPREAD_PCT,
+    max_age_sec: float = MAX_AGE_INTRADAY_SEC,
+    now_utc: Optional[datetime] = None,
+    stage2_runner: Optional[Callable[..., CspStage2Result]] = None,
+    paper_only: bool = True,
+) -> SelectedOptionContract:
+    """Select a Round-4-compliant CSP from the exact freshness-verified ORATS payload."""
+    sym = str(symbol or "").strip().upper()
+    spot_num = _num(spot)
+    if not sym or spot_num is None or spot_num <= 0.0:
+        return _fail_contract(sym, "wheel_csp", None, ["SPOT_MISSING"], option_type="PUT", paper_only=paper_only)
+
+    if orats_payload is None:
+        try:
+            orats_payload = get_orats_live_strikes(sym)
+        except OratsUnavailableError:
+            return _fail_contract(sym, "wheel_csp", None, [CODE_ORATS_UNAVAILABLE], option_type="PUT", paper_only=paper_only)
+
+    fresh = validate_orats_payload_freshness(orats_payload, ticker=sym, max_age_sec=max_age_sec, now_utc=now_utc)
+    if not fresh.fresh:
+        return _fail_contract(sym, "wheel_csp", fresh, [CODE_ORATS_STALE_OR_INVALID], option_type="PUT", paper_only=paper_only)
+
+    win = get_round4_entry_window("wheel_csp", vix=vix, regime=regime)
+    assert win is not None
+    ref_d = as_of_date or (now_utc.date() if now_utc else date.today())
+
+    trade: Optional[Mapping[str, Any]] = None
+    if stage2_runner is not None:
+        res = stage2_runner(
+            sym,
+            spot_num,
+            dte_min=win.dte_min,
+            dte_max=win.dte_max,
+            delta_lo=win.delta_lo,
+            delta_hi=win.delta_hi,
+        )
+        trade = res.selected_trade if (res and res.success and isinstance(res.selected_trade, Mapping)) else None
+    else:
+        # P1-2: select directly from the exact freshness-verified payload (no unchecked second fetch)
+        trade = _select_single_leg_from_payload(
+            orats_payload,
+            option_type="PUT",
+            spot=spot_num,
+            ref_date=ref_d,
+            dte_min=win.dte_min,
+            dte_max=win.dte_max,
+            delta_lo=win.delta_lo,
+            delta_hi=win.delta_hi,
+            max_spread_pct=max_spread_pct,
+        )
+
+    if not trade:
+        return _fail_contract(
+            sym, "wheel_csp", fresh, [CODE_NO_QUALIFYING_CONTRACT],
+            option_type="PUT", data_fresh=True, paper_only=paper_only,
+        )
+
+    validated, val_errors = _validate_single_leg_trade(
+        trade,
+        ref_date=ref_d,
+        dte_min=win.dte_min,
+        dte_max=win.dte_max,
+        delta_lo=win.delta_lo,
+        delta_hi=win.delta_hi,
+        max_spread_pct=max_spread_pct,
+    )
+    if validated is None:
+        return _fail_contract(
+            sym, "wheel_csp", fresh, val_errors,
+            option_type="PUT", data_fresh=True, paper_only=paper_only,
+        )
+
+    strike = validated["strike"]
+    limit_px = validated["limit_price"]
+    per_contract_collateral = round(strike * 100.0, 2)
+    qty = _compute_qty(per_contract_collateral, max_collateral)
+    if qty is None:
+        return _fail_contract(
+            sym, "wheel_csp", fresh, [CODE_COLLATERAL_INVALID],
+            option_type="PUT", data_fresh=True, paper_only=paper_only,
+        )
+
+    collateral = round(per_contract_collateral * qty, 2)
+    max_profit = round(limit_px * 100.0 * qty, 2)
+    max_loss = round(max(0.0, (strike - limit_px) * 100.0 * qty), 2)
+    return SelectedOptionContract(
+        symbol=sym,
+        strategy_id="wheel_csp",
+        available=True,
+        instrument="option",
+        option_type="PUT",
+        order_side="Sell to open",
+        expiration=validated["expiration"],
+        dte=validated["dte"],
+        short_strike=strike,
+        quantity=qty,
+        limit_price=limit_px,
+        collateral=collateral,
+        max_loss=max_loss,
+        max_profit=max_profit,
+        short_delta=validated["short_delta"],
+        data_fresh=True,
+        data_timestamp_utc=fresh.data_timestamp_utc,
+        paper_only=paper_only,
+        freshness=fresh,
+    )
+
+
+def select_cc_contract(
+    symbol: str,
+    spot: float,
+    *,
+    held_shares: Optional[int] = None,
+    existing_short_call_contracts: int = 0,
+    cost_basis: Optional[float] = None,
+    is_repair: bool = False,
+    orats_payload: Any = None,
+    as_of_date: Optional[date] = None,
+    vix: Optional[float] = None,
+    regime: Optional[str] = None,
+    max_spread_pct: float = DEFAULT_MAX_SPREAD_PCT,
+    max_age_sec: float = MAX_AGE_INTRADAY_SEC,
+    now_utc: Optional[datetime] = None,
+    stage2_runner: Optional[Callable[..., CcStage2Result]] = None,
+    paper_only: bool = True,
+) -> SelectedOptionContract:
+    """Select a Round-4-compliant CC from the exact freshness-verified ORATS payload.
+
+    P1-5: Fails closed when held_shares is None/invalid/<100, when uncovered shares
+    (held_shares - existing_short_call_contracts*100) < 100, or when cost_basis is unknown.
+    """
+    sym = str(symbol or "").strip().upper()
+    spot_num = _num(spot)
+    if not sym or spot_num is None or spot_num <= 0.0:
+        return _fail_contract(sym, "cc_overlay", None, ["SPOT_MISSING"], option_type="CALL", paper_only=paper_only)
+
+    hs = _num(held_shares)
+    esc = _num(existing_short_call_contracts)
+    if hs is None or hs < 100 or hs != int(hs):
+        return _fail_contract(sym, "cc_overlay", None, [CODE_CC_SHARES_REQUIRED], option_type="CALL", paper_only=paper_only)
+    if esc is None or esc < 0 or esc != int(esc):
+        return _fail_contract(sym, "cc_overlay", None, [CODE_CC_UNCOVERED_INSUFFICIENT], option_type="CALL", paper_only=paper_only)
+    uncovered_shares = int(hs) - int(esc) * 100
+    qty = uncovered_shares // 100
+    if qty <= 0:
+        return _fail_contract(sym, "cc_overlay", None, [CODE_CC_UNCOVERED_INSUFFICIENT], option_type="CALL", paper_only=paper_only)
+
+    basis = _num(cost_basis)
+    if basis is None or basis <= 0.0:
+        return _fail_contract(sym, "cc_overlay", None, [CODE_CC_BASIS_UNKNOWN], option_type="CALL", paper_only=paper_only)
+
+    if orats_payload is None:
+        try:
+            orats_payload = get_orats_live_strikes(sym)
+        except OratsUnavailableError:
+            return _fail_contract(sym, "cc_overlay", None, [CODE_ORATS_UNAVAILABLE], option_type="CALL", paper_only=paper_only)
+
+    fresh = validate_orats_payload_freshness(orats_payload, ticker=sym, max_age_sec=max_age_sec, now_utc=now_utc)
+    if not fresh.fresh:
+        return _fail_contract(sym, "cc_overlay", fresh, [CODE_ORATS_STALE_OR_INVALID], option_type="CALL", paper_only=paper_only)
+
+    win = get_round4_entry_window("cc_overlay", vix=vix, regime=regime, is_repair=is_repair)
+    assert win is not None
+    ref_d = as_of_date or (now_utc.date() if now_utc else date.today())
+
+    trade: Optional[Mapping[str, Any]] = None
+    if stage2_runner is not None:
+        res = stage2_runner(
+            sym,
+            spot_num,
+            dte_min=win.dte_min,
+            dte_max=win.dte_max,
+            delta_lo=win.delta_lo,
+            delta_hi=win.delta_hi,
+        )
+        trade = res.selected_trade if (res and res.success and isinstance(res.selected_trade, Mapping)) else None
+    else:
+        trade = _select_single_leg_from_payload(
+            orats_payload,
+            option_type="CALL",
+            spot=spot_num,
+            ref_date=ref_d,
+            dte_min=win.dte_min,
+            dte_max=win.dte_max,
+            delta_lo=win.delta_lo,
+            delta_hi=win.delta_hi,
+            max_spread_pct=max_spread_pct,
+            min_strike=basis,
+        )
+
+    if not trade:
+        return _fail_contract(
+            sym, "cc_overlay", fresh, [CODE_NO_QUALIFYING_CONTRACT],
+            option_type="CALL", data_fresh=True, paper_only=paper_only,
+        )
+
+    validated, val_errors = _validate_single_leg_trade(
+        trade,
+        ref_date=ref_d,
+        dte_min=win.dte_min,
+        dte_max=win.dte_max,
+        delta_lo=win.delta_lo,
+        delta_hi=win.delta_hi,
+        max_spread_pct=max_spread_pct,
+    )
+    if validated is None:
+        return _fail_contract(
+            sym, "cc_overlay", fresh, val_errors,
+            option_type="CALL", data_fresh=True, paper_only=paper_only,
+        )
+
+    strike = validated["strike"]
+    if strike < basis:
+        return _fail_contract(
+            sym, "cc_overlay", fresh, [CODE_CC_BELOW_COST_BASIS],
+            option_type="CALL", data_fresh=True, paper_only=paper_only,
+        )
+
+    limit_px = validated["limit_price"]
+    max_profit = round(limit_px * 100.0 * qty, 2)
+    # P2-8: realistic share downside risk net of call premium (never misleading $0.00)
+    share_downside = round(max(0.0, (basis - limit_px) * 100.0 * qty), 2)
+    return SelectedOptionContract(
+        symbol=sym,
+        strategy_id="cc_overlay",
+        available=True,
+        instrument="option",
+        option_type="CALL",
+        order_side="Sell to open",
+        expiration=validated["expiration"],
+        dte=validated["dte"],
+        short_strike=strike,
+        quantity=qty,
+        limit_price=limit_px,
+        collateral=0.0,
+        max_loss=share_downside,
+        max_profit=max_profit,
+        short_delta=validated["short_delta"],
+        data_fresh=True,
+        data_timestamp_utc=fresh.data_timestamp_utc,
+        paper_only=paper_only,
+        freshness=fresh,
+    )
 
 
 def _select_expiry_candidates(
@@ -487,15 +649,19 @@ def select_xsp_bpcs(
 ) -> SelectedOptionContract:
     """Select an XSP Bull Put Credit Spread (35-45 DTE, 0.15-0.20 delta, $5 wide, credit >= 25% width)."""
     paper_only = not bool(xsp_permissions_verified)
+    w_num = _num(width)
+    if w_num is None or w_num <= 0.0:
+        return _fail_contract("XSP", "xsp_bpcs", None, [CODE_XSP_SPREAD_UNAVAILABLE], instrument="spread", option_type="PUT", paper_only=paper_only)
+
     if orats_payload is None:
         try:
             orats_payload = get_orats_live_strikes("XSP")
         except OratsUnavailableError:
-            return _stale_contract("XSP", "xsp_bpcs", None, [CODE_ORATS_UNAVAILABLE], instrument="spread", paper_only=paper_only)
+            return _fail_contract("XSP", "xsp_bpcs", None, [CODE_ORATS_UNAVAILABLE], instrument="spread", option_type="PUT", paper_only=paper_only)
 
     fresh = validate_orats_payload_freshness(orats_payload, ticker="XSP", max_age_sec=max_age_sec, now_utc=now_utc)
     if not fresh.fresh:
-        return _stale_contract("XSP", "xsp_bpcs", fresh, [CODE_ORATS_STALE_OR_INVALID], instrument="spread", paper_only=paper_only)
+        return _fail_contract("XSP", "xsp_bpcs", fresh, [CODE_ORATS_STALE_OR_INVALID], instrument="spread", option_type="PUT", paper_only=paper_only)
 
     win = get_round4_entry_window("xsp_bpcs")
     assert win is not None
@@ -516,7 +682,7 @@ def select_xsp_bpcs(
             s_delta = _row_put_delta(s_row)
             if s_delta is None or not (win.delta_lo <= s_delta <= win.delta_hi):
                 continue
-            l_strike = round(s_strike - width, 2)
+            l_strike = round(s_strike - w_num, 2)
             l_row = by_strike.get(l_strike)
             if l_row is None:
                 continue
@@ -528,7 +694,8 @@ def select_xsp_bpcs(
             if _spread_pct(s_bid, s_ask) > max_spread_pct or _spread_pct(l_bid, l_ask) > max_spread_pct:
                 continue
             net_credit = round(s_mid - l_mid, 2)
-            if net_credit <= 0 or (net_credit / width) < min_credit_pct:
+            # P1-4: strictly reject credit >= width or non-positive max loss
+            if net_credit <= 0.0 or net_credit >= w_num or (net_credit / w_num) < min_credit_pct:
                 continue
             score = net_credit - abs(s_delta - 0.175)
             cand = {
@@ -543,26 +710,24 @@ def select_xsp_bpcs(
                 best = (score, cand)
 
     if best is None:
-        return SelectedOptionContract(
-            symbol="XSP",
-            strategy_id="xsp_bpcs",
-            available=False,
-            instrument="spread",
-            option_type="PUT",
-            data_fresh=True,
-            data_timestamp_utc=fresh.data_timestamp_utc,
-            paper_only=paper_only,
-            reason_codes=[CODE_XSP_SPREAD_UNAVAILABLE],
-            freshness=fresh,
+        return _fail_contract(
+            "XSP", "xsp_bpcs", fresh, [CODE_XSP_SPREAD_UNAVAILABLE],
+            instrument="spread", option_type="PUT", data_fresh=True, paper_only=paper_only,
         )
 
     c = best[1]
-    per_contract_max_loss = round((width - c["net_credit"]) * 100.0, 2)
-    qty = 1
-    if max_collateral is not None and _num(max_collateral) is not None and per_contract_max_loss > 0:
-        qty = max(0, int(float(max_collateral) // per_contract_max_loss))
-    if qty <= 0:
-        return _stale_contract("XSP", "xsp_bpcs", fresh, ["INSUFFICIENT_COLLATERAL_FOR_1_CONTRACT"], instrument="spread", paper_only=paper_only)
+    per_contract_max_loss = round((w_num - c["net_credit"]) * 100.0, 2)
+    if per_contract_max_loss <= 0.0:
+        return _fail_contract(
+            "XSP", "xsp_bpcs", fresh, [CODE_XSP_SPREAD_UNAVAILABLE],
+            instrument="spread", option_type="PUT", data_fresh=True, paper_only=paper_only,
+        )
+    qty = _compute_qty(per_contract_max_loss, max_collateral)
+    if qty is None:
+        return _fail_contract(
+            "XSP", "xsp_bpcs", fresh, [CODE_COLLATERAL_INVALID],
+            instrument="spread", option_type="PUT", data_fresh=True, paper_only=paper_only,
+        )
 
     max_loss = round(per_contract_max_loss * qty, 2)
     max_profit = round(c["net_credit"] * 100.0 * qty, 2)
@@ -582,7 +747,7 @@ def select_xsp_bpcs(
         collateral=max_loss,
         max_loss=max_loss,
         max_profit=max_profit,
-        width=round(width, 2),
+        width=round(w_num, 2),
         short_delta=c["short_delta"],
         data_fresh=True,
         data_timestamp_utc=fresh.data_timestamp_utc,
@@ -604,15 +769,19 @@ def select_xsp_iron_condor(
 ) -> SelectedOptionContract:
     """Select an XSP Iron Condor (35-45 DTE, 0.12-0.16 delta each side, $5 wings)."""
     paper_only = not bool(xsp_permissions_verified)
+    w_num = _num(width)
+    if w_num is None or w_num <= 0.0:
+        return _fail_contract("XSP", "xsp_iron_condor", None, [CODE_XSP_CONDOR_UNAVAILABLE], instrument="iron_condor", option_type="IRON_CONDOR", paper_only=paper_only)
+
     if orats_payload is None:
         try:
             orats_payload = get_orats_live_strikes("XSP")
         except OratsUnavailableError:
-            return _stale_contract("XSP", "xsp_iron_condor", None, [CODE_ORATS_UNAVAILABLE], instrument="iron_condor", paper_only=paper_only)
+            return _fail_contract("XSP", "xsp_iron_condor", None, [CODE_ORATS_UNAVAILABLE], instrument="iron_condor", option_type="IRON_CONDOR", paper_only=paper_only)
 
     fresh = validate_orats_payload_freshness(orats_payload, ticker="XSP", max_age_sec=max_age_sec, now_utc=now_utc)
     if not fresh.fresh:
-        return _stale_contract("XSP", "xsp_iron_condor", fresh, [CODE_ORATS_STALE_OR_INVALID], instrument="iron_condor", paper_only=paper_only)
+        return _fail_contract("XSP", "xsp_iron_condor", fresh, [CODE_ORATS_STALE_OR_INVALID], instrument="iron_condor", option_type="IRON_CONDOR", paper_only=paper_only)
 
     win = get_round4_entry_window("xsp_iron_condor")
     assert win is not None
@@ -635,7 +804,7 @@ def select_xsp_iron_condor(
         for s_strike, s_row in by_strike.items():
             p_delta = _row_put_delta(s_row)
             if p_delta is not None and win.delta_lo <= p_delta <= win.delta_hi:
-                lp_strike = round(s_strike - width, 2)
+                lp_strike = round(s_strike - w_num, 2)
                 lp_row = by_strike.get(lp_strike)
                 if lp_row is not None:
                     sb, sa = _num(s_row.get("putBidPrice")), _num(s_row.get("putAskPrice"))
@@ -645,7 +814,7 @@ def select_xsp_iron_condor(
                         sm is not None and lm is not None
                         and sb is not None and sa is not None and lb is not None and la is not None
                         and _spread_pct(sb, sa) <= max_spread_pct and _spread_pct(lb, la) <= max_spread_pct
-                        and (sm - lm) > 0
+                        and 0.0 < (sm - lm) < w_num
                     ):
                         p_credit = round(sm - lm, 2)
                         p_score = p_credit - abs(p_delta - 0.15)
@@ -653,7 +822,7 @@ def select_xsp_iron_condor(
                             best_put = (p_score, {"short": s_strike, "long": lp_strike, "credit": p_credit, "delta": round(p_delta, 4)})
             c_delta = _row_call_delta(s_row)
             if c_delta is not None and win.delta_lo <= c_delta <= win.delta_hi:
-                lc_strike = round(s_strike + width, 2)
+                lc_strike = round(s_strike + w_num, 2)
                 lc_row = by_strike.get(lc_strike)
                 if lc_row is not None:
                     sb, sa = _num(s_row.get("callBidPrice")), _num(s_row.get("callAskPrice"))
@@ -663,7 +832,7 @@ def select_xsp_iron_condor(
                         sm is not None and lm is not None
                         and sb is not None and sa is not None and lb is not None and la is not None
                         and _spread_pct(sb, sa) <= max_spread_pct and _spread_pct(lb, la) <= max_spread_pct
-                        and (sm - lm) > 0
+                        and 0.0 < (sm - lm) < w_num
                     ):
                         c_credit = round(sm - lm, 2)
                         c_score = c_credit - abs(c_delta - 0.15)
@@ -672,7 +841,7 @@ def select_xsp_iron_condor(
 
         if best_put and best_call and best_put[1]["short"] < best_call[1]["short"]:
             total_credit = round(best_put[1]["credit"] + best_call[1]["credit"], 2)
-            if total_credit < width:
+            if 0.0 < total_credit < w_num:
                 cand = {
                     "exp": exp_str,
                     "dte": dte,
@@ -688,26 +857,24 @@ def select_xsp_iron_condor(
                     best = (total_credit, cand)
 
     if best is None:
-        return SelectedOptionContract(
-            symbol="XSP",
-            strategy_id="xsp_iron_condor",
-            available=False,
-            instrument="iron_condor",
-            option_type="IRON_CONDOR",
-            data_fresh=True,
-            data_timestamp_utc=fresh.data_timestamp_utc,
-            paper_only=paper_only,
-            reason_codes=[CODE_XSP_CONDOR_UNAVAILABLE],
-            freshness=fresh,
+        return _fail_contract(
+            "XSP", "xsp_iron_condor", fresh, [CODE_XSP_CONDOR_UNAVAILABLE],
+            instrument="iron_condor", option_type="IRON_CONDOR", data_fresh=True, paper_only=paper_only,
         )
 
     c = best[1]
-    per_contract_max_loss = round((width - c["net_credit"]) * 100.0, 2)
-    qty = 1
-    if max_collateral is not None and _num(max_collateral) is not None and per_contract_max_loss > 0:
-        qty = max(0, int(float(max_collateral) // per_contract_max_loss))
-    if qty <= 0:
-        return _stale_contract("XSP", "xsp_iron_condor", fresh, ["INSUFFICIENT_COLLATERAL_FOR_1_CONTRACT"], instrument="iron_condor", paper_only=paper_only)
+    per_contract_max_loss = round((w_num - c["net_credit"]) * 100.0, 2)
+    if per_contract_max_loss <= 0.0:
+        return _fail_contract(
+            "XSP", "xsp_iron_condor", fresh, [CODE_XSP_CONDOR_UNAVAILABLE],
+            instrument="iron_condor", option_type="IRON_CONDOR", data_fresh=True, paper_only=paper_only,
+        )
+    qty = _compute_qty(per_contract_max_loss, max_collateral)
+    if qty is None:
+        return _fail_contract(
+            "XSP", "xsp_iron_condor", fresh, [CODE_COLLATERAL_INVALID],
+            instrument="iron_condor", option_type="IRON_CONDOR", data_fresh=True, paper_only=paper_only,
+        )
 
     max_loss = round(per_contract_max_loss * qty, 2)
     max_profit = round(c["net_credit"] * 100.0 * qty, 2)
@@ -729,7 +896,7 @@ def select_xsp_iron_condor(
         collateral=max_loss,
         max_loss=max_loss,
         max_profit=max_profit,
-        width=round(width, 2),
+        width=round(w_num, 2),
         short_delta=c["put_delta"],
         call_short_delta=c["call_delta"],
         data_fresh=True,
@@ -749,14 +916,14 @@ def select_contract_for_strategy(
     sid = normalize_round4_strategy(strategy_id)
     if sid == "wheel_csp":
         if spot is None or _num(spot) is None or float(spot) <= 0:
-            return _stale_contract(symbol, "wheel_csp", None, ["SPOT_MISSING"])
+            return _fail_contract(symbol, "wheel_csp", None, ["SPOT_MISSING"])
         return select_csp_contract(symbol, float(spot), **kwargs)
     if sid == "cc_overlay":
         if spot is None or _num(spot) is None or float(spot) <= 0:
-            return _stale_contract(symbol, "cc_overlay", None, ["SPOT_MISSING"])
+            return _fail_contract(symbol, "cc_overlay", None, ["SPOT_MISSING"])
         return select_cc_contract(symbol, float(spot), **kwargs)
     if sid == "xsp_bpcs":
         return select_xsp_bpcs(**kwargs)
     if sid == "xsp_iron_condor":
         return select_xsp_iron_condor(**kwargs)
-    return _stale_contract(symbol, str(strategy_id or ""), None, ["STRATEGY_UNKNOWN"])
+    return _fail_contract(symbol, str(strategy_id or ""), None, ["STRATEGY_UNKNOWN"])

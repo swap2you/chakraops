@@ -38,6 +38,8 @@ CODE_MARGIN_FORBIDDEN = "MARGIN_BORROWING_FORBIDDEN"
 CODE_HARD_GATES_REQUIRED = "HARD_GATES_NOT_PASSED"
 CODE_NO_AUTO_AVERAGE_DOWN = "NO_AUTO_AVERAGE_DOWN"
 CODE_CASH_FLOOR_BREACH = "CASH_FLOOR_72K_BREACH"
+CODE_LOT_ID_DUPLICATE = "LOT_ID_DUPLICATE"
+CODE_RESERVED_RISK_INVALID = "LOT_RESERVED_RISK_INVALID"
 
 
 def _num(val: Any) -> Optional[float]:
@@ -159,7 +161,9 @@ class LotEnvelopeTracker:
         # Hard invariant: envelope can NEVER exceed $40K net-new-risk cap
         self.envelope_cap: float = min(float(cap), MAX_NET_NEW_RISK_CAP)
         self.max_lots: int = max(1, int(max_lots))
-        self.reserved_risk: float = max(0.0, float(_num(reserved_risk) or 0.0))
+        res_num = _num(reserved_risk)
+        self._reserved_invalid: bool = res_num is None or res_num < 0.0
+        self.reserved_risk: float = 0.0 if self._reserved_invalid else float(res_num)
         self._lots: Dict[str, LotPosition] = {}
 
     @property
@@ -168,6 +172,8 @@ class LotEnvelopeTracker:
 
     @property
     def active_risk_total(self) -> float:
+        if self._reserved_invalid:
+            return self.envelope_cap
         return round(self.reserved_risk + sum(lot.active_risk for lot in self.open_lots), 2)
 
     @property
@@ -179,30 +185,31 @@ class LotEnvelopeTracker:
         lot_max_loss: float,
         *,
         symbol: str,
-        hard_gates_passed: bool,
-        margin_borrowed: Optional[float] = 0.0,
+        hard_gates_passed: Any,
+        margin_borrowed: Optional[float] = None,
         unencumbered_cash: Optional[float] = None,
-        at_or_above_cost: Optional[bool] = True,
+        at_or_above_cost: Optional[bool] = None,
     ) -> LotCheckDecision:
         reasons: List[str] = []
         risk = _num(lot_max_loss)
-        if not hard_gates_passed:
+        if self._reserved_invalid:
+            reasons.append(CODE_RESERVED_RISK_INVALID)
+        if hard_gates_passed is not True:
             reasons.append(CODE_HARD_GATES_REQUIRED)
         mb = _num(margin_borrowed)
-        if mb is None or mb > 0.0:
+        if mb is None or mb != 0.0:
             reasons.append(CODE_MARGIN_FORBIDDEN)
         if len(self.open_lots) >= self.max_lots:
             reasons.append(CODE_MAX_LOTS_REACHED)
         if risk is None or risk <= 0 or (self.active_risk_total + risk) > self.envelope_cap + 1e-6:
             reasons.append(CODE_ENVELOPE_CAP_EXCEEDED)
-        sym_up = symbol.strip().upper()
+        sym_up = str(symbol or "").strip().upper()
         has_open_same_symbol = any(lot.symbol == sym_up for lot in self.open_lots)
         if has_open_same_symbol and at_or_above_cost is not True:
             reasons.append(CODE_NO_AUTO_AVERAGE_DOWN)
-        if unencumbered_cash is not None:
-            uc = _num(unencumbered_cash)
-            if uc is None or risk is None or (uc - risk) < PERMANENT_CASH_FLOOR - 1e-6:
-                reasons.append(CODE_CASH_FLOOR_BREACH)
+        uc = _num(unencumbered_cash)
+        if uc is None or risk is None or (uc - risk) < PERMANENT_CASH_FLOOR - 1e-6:
+            reasons.append(CODE_CASH_FLOOR_BREACH)
         return LotCheckDecision(
             approved=not reasons,
             remaining_envelope=self.remaining_envelope,
@@ -214,11 +221,18 @@ class LotEnvelopeTracker:
         self,
         lot: LotPosition,
         *,
-        hard_gates_passed: bool,
-        margin_borrowed: Optional[float] = 0.0,
+        hard_gates_passed: Any,
+        margin_borrowed: Optional[float] = None,
         unencumbered_cash: Optional[float] = None,
-        at_or_above_cost: Optional[bool] = True,
+        at_or_above_cost: Optional[bool] = None,
     ) -> LotCheckDecision:
+        if not str(lot.lot_id or "").strip() or lot.lot_id in self._lots:
+            return LotCheckDecision(
+                approved=False,
+                remaining_envelope=self.remaining_envelope,
+                active_risk_total=self.active_risk_total,
+                reason_codes=[CODE_LOT_ID_DUPLICATE],
+            )
         check = self.check_add_lot(
             lot.initial_max_loss,
             symbol=lot.symbol,

@@ -39,6 +39,8 @@ CODE_FLOOR_RISK_OFF = "FLOOR_REGIME_RISK_OFF"
 CODE_FLOOR_DISORDERLY_TAPE = "FLOOR_DISORDERLY_TAPE_ATR_GE_8"
 CODE_FLOOR_XSP_IC_REGIME = "XSP_IC_REQUIRES_RISK_ON"
 CODE_FLOOR_CC_SHARES = "CC_REQUIRES_100_SHARES"
+CODE_FLOOR_CC_UNCOVERED = "CC_INSUFFICIENT_UNCOVERED_SHARES"
+CODE_FLOOR_CC_BASIS_UNKNOWN = "CC_COST_BASIS_UNKNOWN"
 CODE_FLOOR_CC_BASIS = "CC_STRIKE_BELOW_COST_BASIS"
 CODE_GRADE_C_PAPER_ONLY = "GRADE_C_PAPER_ONLY"
 CODE_SCORE_BELOW_MIN = "TEXTURE_SCORE_BELOW_50"
@@ -101,6 +103,7 @@ def score_texture_0_100(
     vrp_ratio: Optional[float] = None,
     vix: Optional[float] = None,
     held_shares: Optional[int] = None,
+    existing_short_calls: Optional[int] = None,
     proposed_strike: Optional[float] = None,
     cost_basis: Optional[float] = None,
 ) -> TextureScoreResult:
@@ -193,9 +196,24 @@ def score_texture_0_100(
             comps["premium_richness"] = 0.0
 
     elif sid == "cc_overlay":
-        if held_shares is not None and int(held_shares) < 100:
+        # P2-6: H10 strictly blocks new entries in RISK_OFF (management SELL/TRIM still allowed)
+        if regime == "RISK_OFF":
+            floor_reasons.append(CODE_FLOOR_RISK_OFF)
+        # P1-5: Fail closed when held_shares is None/invalid/<100 or uncovered shares < 100
+        hs_num = _num(held_shares)
+        esc_num = _num(existing_short_calls) if existing_short_calls is not None else 0.0
+        if hs_num is None or hs_num < 100 or hs_num != int(hs_num):
             floor_reasons.append(CODE_FLOOR_CC_SHARES)
-        if proposed_strike is not None and cost_basis is not None and float(proposed_strike) < float(cost_basis):
+        elif esc_num is None or esc_num < 0 or esc_num != int(esc_num):
+            floor_reasons.append(CODE_FLOOR_CC_UNCOVERED)
+        elif (int(hs_num) - int(esc_num) * 100) < 100:
+            floor_reasons.append(CODE_FLOOR_CC_UNCOVERED)
+        # P1-5: Require verified positive cost_basis and strike >= cost_basis
+        basis_num = _num(cost_basis)
+        strike_num = _num(proposed_strike)
+        if basis_num is None or basis_num <= 0:
+            floor_reasons.append(CODE_FLOOR_CC_BASIS_UNKNOWN)
+        elif strike_num is not None and strike_num < basis_num:
             floor_reasons.append(CODE_FLOOR_CC_BASIS)
         if atr_pct >= DISORDERLY_TAPE_ATR_PCT_MAX:
             floor_reasons.append(CODE_FLOOR_DISORDERLY_TAPE)

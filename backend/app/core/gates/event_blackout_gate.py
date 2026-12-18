@@ -207,6 +207,8 @@ def evaluate_event_gate(
 ) -> EventGateResult:
     """Evaluate all Ren & Kai event-blackout gates (fail-closed, deterministic)."""
     now = now_utc or datetime.now(timezone.utc)
+    if not isinstance(payload, Mapping):
+        return fail_closed_result("", "", now, EventReason.EVALUATION_ERROR)
     raw_sid = str(payload.get("strategy_id") or "").strip().lower()
     sid = _STRATEGY_MAP.get(raw_sid)
     sym = str(payload.get("symbol") or "").strip().upper()
@@ -303,8 +305,15 @@ def evaluate_event_gate(
             # 2c) Binary FDA / Investor Day / Regulatory rulings
             if payload.get("clinical_stage_binary") is True and sid == "wheel_csp":
                 reasons.append(EventReason.FDA_BINARY_EXCLUDED)
-            for ev in payload.get("events") or []:
+            raw_events = payload.get("events")
+            if raw_events is not None and not isinstance(raw_events, (list, tuple)):
+                reasons.append(EventReason.CORPORATE_EVENT_WINDOW)
+                fc = True
+                raw_events = []
+            for ev in raw_events or []:
                 if not isinstance(ev, Mapping):
+                    reasons.append(EventReason.CORPORATE_EVENT_WINDOW)
+                    fc = True
                     continue
                 ev_date = _parse_date(ev.get("date"))
                 ev_type = str(ev.get("type") or "").strip().upper()

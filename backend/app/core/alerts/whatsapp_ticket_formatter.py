@@ -95,11 +95,20 @@ def ticket_field_issues(t: RobinhoodTicket) -> List[str]:
     q = _finite(t.quantity)
     if t.quantity is not None and (q is None or q <= 0 or q != int(q)):
         issues.append("Quantity invalid")
-    for name, val in (("Limit price", t.limit_price), ("Collateral", t.collateral), ("Strike", t.strike)):
+    for name, val in (
+        ("Limit price", t.limit_price),
+        ("Collateral", t.collateral),
+        ("Strike", t.strike),
+        ("Max loss", t.max_loss),
+    ):
         if val is not None:
             v = _finite(val)
-            if v is None or v < 0 or (name != "Collateral" and v == 0):
+            if v is None or v < 0 or (name not in {"Collateral", "Max loss"} and v == 0):
                 issues.append(f"{name} invalid")
+    if t.instrument == "iron_condor":
+        ic_legs = (t.strike, t.long_strike, t.call_short_strike, t.call_long_strike)
+        if any(_finite(x) is None or float(x) <= 0 for x in ic_legs):
+            issues.append("Iron condor legs incomplete")
     return issues
 
 
@@ -110,7 +119,9 @@ def _strike_text(t: RobinhoodTicket) -> str:
     if sv is None or sv <= 0:
         return "N/A"
     base = f"${t.strike:,.2f} {(t.option_type or '').upper()}".strip()
-    if t.instrument == "iron_condor" and t.long_strike is not None and t.call_short_strike is not None and t.call_long_strike is not None:
+    if t.instrument == "iron_condor":
+        if any(_finite(x) is None or float(x) <= 0 for x in (t.strike, t.long_strike, t.call_short_strike, t.call_long_strike)):
+            return "N/A"
         return (
             f"Put ${t.strike:,.2f}/${t.long_strike:,.2f} · "
             f"Call ${t.call_short_strike:,.2f}/${t.call_long_strike:,.2f} IRON CONDOR"
@@ -177,7 +188,7 @@ def format_whatsapp_ticket(t: RobinhoodTicket) -> str:
         f"- **Limit Price:** {_money(t.limit_price)}",
         f"- **Collateral:** {_money(t.collateral)}",
     ]
-    if _finite(t.max_loss) is not None:
+    if t.max_loss is not None:
         lines.append(f"- **Max Loss:** {_money(t.max_loss)}")
     if t.dte is not None:
         delta_txt = f" · |Δ| {abs(float(t.short_delta)):.2f}" if _finite(t.short_delta) is not None else ""
@@ -203,6 +214,12 @@ def format_whatsapp_ticket(t: RobinhoodTicket) -> str:
             lines.append(f"- ⛔ {issue} → do not act")
     if t.why:
         lines += ["", "**💡 Why**", f"- {t.why}"]
+    if t.instrument in {"option", "spread", "iron_condor"}:
+        lines += [
+            "",
+            "**🎯 Management Plan (Round 4/5)**",
+            "- Quick partial: **20–30%** profit · Standard take: **50%** profit · Time: **21 DTE** · Stop: **2× credit**",
+        ]
 
     lines += ["", "**📱 Robinhood App Steps**"]
     if action in {"HOLD", "BLOCKED"} or field_issues or (not gates_pass and action in _ENTRY_ACTIONS):

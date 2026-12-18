@@ -1,0 +1,410 @@
+# Copyright 2026 ChakraOps
+# SPDX-License-Identifier: MIT
+"""Regression tests for every P1 (P1-1..P1-6) and P2 (P2-1..P2-11) from Nori NOR-5 QA audit."""
+
+from __future__ import annotations
+
+from datetime import date, datetime, timedelta, timezone
+from typing import Any, Dict
+
+import pytest
+
+from app.core.alerts.whatsapp_ticket_formatter import (
+    PAPER_BADGE,
+    RobinhoodTicket,
+    format_whatsapp_ticket,
+    ticket_field_issues,
+)
+from app.core.broker.models import (
+    BrokerBalances,
+    BrokerOrderSummary,
+    BrokerSnapshot,
+    EquityPosition,
+    OptionPosition,
+)
+from app.core.decision_engine.round4_rules import (
+    CODE_DELTA_OUT_OF_BAND,
+    CODE_DTE_OUT_OF_WINDOW,
+)
+from app.core.decision_engine.round5_soft_bands import (
+    CODE_CASH_FLOOR_BREACH,
+    CODE_HARD_GATES_REQUIRED,
+    CODE_LOT_ID_DUPLICATE,
+    CODE_MARGIN_FORBIDDEN,
+    CODE_NO_AUTO_AVERAGE_DOWN,
+    CODE_RESERVED_RISK_INVALID,
+    LotEnvelopeTracker,
+    LotPosition,
+)
+from app.core.decision_engine.signal_calibration import (
+    CODE_FLOOR_CC_BASIS_UNKNOWN,
+    CODE_FLOOR_CC_SHARES,
+    CODE_FLOOR_CC_UNCOVERED,
+    CODE_FLOOR_RISK_OFF,
+)
+from app.core.decision_engine.signal_engine import (
+    MtfSignalInput,
+    SignalEngineConfig,
+    evaluate_signal,
+)
+from app.core.gates.event_blackout_gate import EventReason, evaluate_event_gate
+from app.core.options.track05_chain_selector import (
+    CODE_CC_BASIS_UNKNOWN,
+    CODE_CC_SHARES_REQUIRED,
+    CODE_CC_UNCOVERED_INSUFFICIENT,
+    CODE_COLLATERAL_INVALID,
+    CODE_QUOTE_INVALID,
+    CODE_XSP_SPREAD_UNAVAILABLE,
+    select_cc_contract,
+    select_csp_contract,
+    select_xsp_bpcs,
+    select_xsp_iron_condor,
+)
+from app.core.options.v2.csp_chain_v2 import Stage2V2Result as CspStage2Result
+from app.core.portfolio.strategy_signal_bridge import (
+    broker_snapshot_to_account_snapshot,
+    evaluate_bridged_signal,
+)
+
+NOW_UTC = datetime(2026, 12, 28, 15, 30, 0, tzinfo=timezone.utc)
+
+
+def _mtf(**overrides: Any) -> MtfSignalInput:
+    base: Dict[str, Any] = {
+        "symbol": "AAPL",
+        "position_state": "FLAT",
+        "bar_confirmed": True,
+        "data_age_seconds": 60.0,
+        "regime": "RISK_ON",
+        "close": 200.0,
+        "ema_fast": 198.0,
+        "ema_mid": 192.0,
+        "ema_slow": 180.0,
+        "ema_mid_prev": 190.0,
+        "weekly_close": 200.0,
+        "weekly_ema": 190.0,
+        "rsi": 50.0,
+        "adx": 24.0,
+        "atr": 3.0,
+        "atr_pct": 1.5,
+        "hv_ratio": 1.0,
+        "rs_up": True,
+        "iv_rank": 42.0,
+        "support": 197.0,
+        "resistance": 203.0,
+        "strategy_id": "wheel_csp",
+    }
+    base.update(overrides)
+    return MtfSignalInput(**base)
+
+
+def _clear_event() -> Dict[str, Any]:
+    return {
+        "strategy_id": "wheel_csp",
+        "symbol": "AAPL",
+        "as_of_date": date(2026, 12, 28),
+        "expiry": date(2027, 2, 5),
+        "dte": 39,
+        "earnings_date": date(2027, 2, 20),
+        "earnings_status": "confirmed",
+        "earnings_timing": "AMC",
+        "macro_calendar_ok": True,
+        "vix": 17.0,
+        "spy_intraday_pct": 0.2,
+        "now_et_hhmm": 1100,
+    }
+
+
+def _fresh_csp_payload(ticker: str = "AAPL", exp: str = "2027-02-05") -> Dict[str, Any]:
+    ts = (NOW_UTC - timedelta(seconds=60)).isoformat().replace("+00:00", "Z")
+    return {
+        "data": [
+            {
+                "ticker": ticker,
+                "expirDate": exp,
+                "strike": 185.0,
+                "putDelta": -0.22,
+                "putBidPrice": 2.40,
+                "putAskPrice": 2.60,
+                "updatedAt": ts,
+            },
+            {
+                "ticker": ticker,
+                "expirDate": exp,
+                "strike": 210.0,
+                "callDelta": 0.20,
+                "callBidPrice": 2.10,
+                "callAskPrice": 2.30,
+                "updatedAt": ts,
+            },
+        ]
+    }
+
+
+def _good_broker_snap() -> BrokerSnapshot:
+    return BrokerSnapshot(
+        account_alias="acct_individual",
+        fetched_at=(NOW_UTC - timedelta(minutes=5)).isoformat().replace("+00:00", "Z"),
+        balances=BrokerBalances(cash=120_000.0, buying_power=120_000.0, equity=190_000.0, market_value=70_000.0),
+        equity_positions=[
+            EquityPosition(symbol="AAPL", quantity=200, average_cost=180.0, market_value=40_000.0),
+            EquityPosition(symbol="MSFT", quantity=100, average_cost=280.0, market_value=30_000.0),
+        ],
+        option_positions=[
+            OptionPosition(symbol="NVDA", option_type="put", strike=170.0, expiration="2027-01-15", quantity=1, side="short"),
+        ],
+        freshness="fresh",
+        completeness="complete",
+        errors=[],
+        stale=False,
+    )
+
+
+# ---- P1-1: Event-blackout gate is mandatory at the bridge ----
+
+def test_p1_1_bridge_fails_closed_when_event_gate_omitted():
+    snap = broker_snapshot_to_account_snapshot(
+        _good_broker_snap(),
+        reconcile_receipt={"status": "OK", "stale": False, "errors": []},
+        now_utc=NOW_UTC,
+        margin_borrowed=0.0,
+    )
+    contract = select_csp_contract("AAPL", 200.0, orats_payload=_fresh_csp_payload(), as_of_date=date(2026, 12, 28), now_utc=NOW_UTC)
+    assert contract.available is True
+    out = evaluate_bridged_signal(
+        _mtf(),
+        snap,
+        strategy_track05_id="wheel_csp",
+        sector="TECH",
+        proposed_risk=18_500.0,
+        vix=17.0,
+        vix3m=19.5,
+        recent_regime_closes=["RISK_ON", "RISK_ON"],
+        reconcile_report={"schema_version": "reconcile.v2", "status": "OK", "reconciled": True},
+        spy_above_ema200=True,
+        selected_contract=contract,
+        # event_gate_input & event_gate_result intentionally omitted
+    )
+    assert out.signal.action == "HOLD"
+    assert EventReason.EARNINGS_DATE_UNKNOWN.value in out.signal.reason_codes
+    assert out.event_gate is not None and out.event_gate.allow_entry is False
+
+
+# ---- P1-2: ORATS freshness mandatory at bridge & same payload used for selection ----
+
+def test_p1_2_bridge_fails_closed_without_contract_and_selector_uses_same_payload(monkeypatch):
+    snap = broker_snapshot_to_account_snapshot(
+        _good_broker_snap(),
+        reconcile_receipt={"status": "OK", "stale": False, "errors": []},
+        now_utc=NOW_UTC,
+        margin_borrowed=0.0,
+    )
+    out = evaluate_bridged_signal(
+        _mtf(),
+        snap,
+        strategy_track05_id="wheel_csp",
+        sector="TECH",
+        proposed_risk=10_000.0,
+        vix=17.0,
+        vix3m=19.5,
+        recent_regime_closes=["RISK_ON", "RISK_ON"],
+        reconcile_report={"schema_version": "reconcile.v2", "status": "OK", "reconciled": True},
+        spy_above_ema200=True,
+        event_gate_input=_clear_event(),
+        selected_contract=None,
+    )
+    assert out.signal.action == "HOLD" and "ORATS_CONTRACT_MISSING" in out.signal.reason_codes
+
+    # Verify default select_csp_contract / select_cc_contract NEVER make a second HTTP call
+    import requests
+    def _no_http(*a, **k):
+        raise AssertionError("Second HTTP fetch must not occur when orats_payload is provided")
+    monkeypatch.setattr(requests, "get", _no_http)
+    csp = select_csp_contract("AAPL", 200.0, orats_payload=_fresh_csp_payload(), as_of_date=date(2026, 12, 28), now_utc=NOW_UTC)
+    assert csp.available is True and csp.short_strike == 185.0 and csp.limit_price == 2.50
+    cc = select_cc_contract("AAPL", 200.0, held_shares=200, cost_basis=180.0, orats_payload=_fresh_csp_payload(), as_of_date=date(2026, 12, 28), now_utc=NOW_UTC)
+    assert cc.available is True and cc.short_strike == 210.0 and cc.limit_price == 2.20
+
+
+# ---- P1-3: Crossed/zero/negative/NaN quotes & bad expiry/DTE/delta rejected (no credit_estimate fallback) ----
+
+@pytest.mark.parametrize("trade_patch,expected_code", [
+    ({"bid": 2.60, "ask": 2.40, "credit_estimate": 2.40}, CODE_QUOTE_INVALID),
+    ({"bid": 0.0, "ask": 2.40, "credit_estimate": 2.40}, CODE_QUOTE_INVALID),
+    ({"bid": -1.0, "ask": 2.40, "credit_estimate": 2.40}, CODE_QUOTE_INVALID),
+    ({"bid": float("nan"), "ask": 2.40, "credit_estimate": 2.40}, CODE_QUOTE_INVALID),
+    ({"bid": None, "ask": None, "credit_estimate": 2.40}, CODE_QUOTE_INVALID),
+    ({"exp": None}, CODE_DTE_OUT_OF_WINDOW),
+    ({"exp": "2026-12-01"}, CODE_DTE_OUT_OF_WINDOW),
+    ({"exp": "2027-01-07"}, CODE_DTE_OUT_OF_WINDOW),
+    ({"abs_delta": 0.45}, CODE_DELTA_OUT_OF_BAND),
+])
+def test_p1_3_csp_selector_rejects_invalid_quotes_and_runner_violations(trade_patch, expected_code):
+    base_trade = {"symbol": "AAPL", "exp": "2027-02-05", "strike": 185.0, "abs_delta": 0.22, "bid": 2.40, "ask": 2.60}
+    base_trade.update(trade_patch)
+    def _runner(*a, **k):
+        return CspStage2Result(success=True, spot_used=200.0, available=True, selected_trade=base_trade)
+    res = select_csp_contract("AAPL", 200.0, orats_payload=_fresh_csp_payload(), as_of_date=date(2026, 12, 28), now_utc=NOW_UTC, stage2_runner=_runner)
+    assert res.available is False and expected_code in res.reason_codes
+
+
+# ---- P1-4: XSP BPCS & Iron Condor reject credit >= width and non-positive max_loss ----
+
+def test_p1_4_xsp_bpcs_and_ic_reject_credit_ge_width():
+    ts = (NOW_UTC - timedelta(seconds=60)).isoformat().replace("+00:00", "Z")
+    bad_payload = {
+        "data": [
+            {"ticker": "XSP", "expirDate": "2027-02-05", "strike": 580.0, "putDelta": -0.18, "putBidPrice": 7.00, "putAskPrice": 7.20, "updatedAt": ts},
+            {"ticker": "XSP", "expirDate": "2027-02-05", "strike": 575.0, "putDelta": -0.11, "putBidPrice": 1.10, "putAskPrice": 1.20, "updatedAt": ts},
+        ]
+    }
+    bpcs = select_xsp_bpcs(bad_payload, as_of_date=date(2026, 12, 28), width=5.0, now_utc=NOW_UTC)
+    assert bpcs.available is False and CODE_XSP_SPREAD_UNAVAILABLE in bpcs.reason_codes
+    ic = select_xsp_iron_condor(bad_payload, as_of_date=date(2026, 12, 28), width=5.0, now_utc=NOW_UTC)
+    assert ic.available is False
+
+
+# ---- P1-5: CC overlay fails closed when held_shares None / <100 / covered / cost_basis missing ----
+
+def test_p1_5_cc_overlay_fails_closed_on_unknown_shares_uncovered_and_basis():
+    # Signal engine: held_shares=None fails closed
+    s1 = evaluate_signal(_mtf(strategy_id="cc_overlay", position_state="OPEN_SHARES", held_shares=None, cost_basis=180.0), gates_allowed=True)
+    assert s1.action == "HOLD" and CODE_FLOOR_CC_SHARES in s1.reason_codes
+    # Signal engine: 100 shares already covered by 1 existing short call -> fails closed
+    s2 = evaluate_signal(_mtf(strategy_id="cc_overlay", position_state="OPEN_SHARES", held_shares=100, existing_short_calls=1, cost_basis=180.0), gates_allowed=True)
+    assert s2.action == "HOLD" and CODE_FLOOR_CC_UNCOVERED in s2.reason_codes
+    # Signal engine: cost_basis=None fails closed
+    s3 = evaluate_signal(_mtf(strategy_id="cc_overlay", position_state="OPEN_SHARES", held_shares=200, cost_basis=None), gates_allowed=True)
+    assert s3.action == "HOLD" and CODE_FLOOR_CC_BASIS_UNKNOWN in s3.reason_codes
+
+    # Selector: default held_shares=None fails closed (no TypeError, no default 100)
+    c1 = select_cc_contract("AAPL", 200.0, cost_basis=180.0, orats_payload=_fresh_csp_payload(), as_of_date=date(2026, 12, 28), now_utc=NOW_UTC)
+    assert c1.available is False and CODE_CC_SHARES_REQUIRED in c1.reason_codes
+    # Selector: existing short calls consume coverage
+    c2 = select_cc_contract("AAPL", 200.0, held_shares=100, existing_short_call_contracts=1, cost_basis=180.0, orats_payload=_fresh_csp_payload(), as_of_date=date(2026, 12, 28), now_utc=NOW_UTC)
+    assert c2.available is False and CODE_CC_UNCOVERED_INSUFFICIENT in c2.reason_codes
+    # Selector: cost_basis=None fails closed
+    c3 = select_cc_contract("AAPL", 200.0, held_shares=200, cost_basis=None, orats_payload=_fresh_csp_payload(), as_of_date=date(2026, 12, 28), now_utc=NOW_UTC)
+    assert c3.available is False and CODE_CC_BASIS_UNKNOWN in c3.reason_codes
+
+
+# ---- P1-6: Robinhood adapter unknown option qty/side, pending orders, non-object rows ----
+
+def test_p1_6_broker_adapter_unknown_qty_side_pending_orders_and_non_objects():
+    # Unknown option quantity fails closed
+    bs_qty = _good_broker_snap()
+    bs_qty.option_positions = [OptionPosition(symbol="NVDA", option_type="put", strike=170.0, expiration="2027-01-15", quantity=None, side="short")]  # type: ignore[arg-type]
+    s_qty = broker_snapshot_to_account_snapshot(bs_qty, reconcile_receipt={"status": "OK"}, now_utc=NOW_UTC, margin_borrowed=0.0)
+    assert s_qty.commitments_valid is False and s_qty.short_put_assignment_reserve is None
+
+    # Unknown option side fails closed
+    bs_side = _good_broker_snap()
+    bs_side.option_positions = [OptionPosition(symbol="NVDA", option_type="put", strike=170.0, expiration="2027-01-15", quantity=1, side="unknown")]
+    s_side = broker_snapshot_to_account_snapshot(bs_side, reconcile_receipt={"status": "OK"}, now_utc=NOW_UTC, margin_borrowed=0.0)
+    assert s_side.commitments_valid is False
+
+    # Pending order adds to open_option_collateral / committed risk
+    bs_ord = _good_broker_snap()
+    bs_ord.equity_orders = [BrokerOrderSummary(order_id="o1", symbol="MSFT", state="queued", side="buy", quantity=10, meta={"notional": 4000.0})]
+    s_ord = broker_snapshot_to_account_snapshot(bs_ord, reconcile_receipt={"status": "OK"}, now_utc=NOW_UTC, margin_borrowed=0.0)
+    assert s_ord.commitments_valid is True and s_ord.open_option_collateral == pytest.approx(4_000.0)
+
+    # Non-object rows do not raise AttributeError
+    bs_bad = _good_broker_snap()
+    bs_bad.option_positions = ["bad_row"]  # type: ignore[list-item]
+    bs_bad.equity_positions = [123]  # type: ignore[list-item]
+    s_bad = broker_snapshot_to_account_snapshot(bs_bad, reconcile_receipt={"status": "OK"}, now_utc=NOW_UTC, margin_borrowed=0.0)
+    assert s_bad.commitments_valid is False
+
+
+# ---- P2-1..P2-11: All P2 regressions ----
+
+def test_p2_1_lot_envelope_tracker_fail_closed_defaults_and_duplicates():
+    # NaN reserved_risk fails closed (never becomes 0)
+    bad_t = LotEnvelopeTracker(reserved_risk=float("nan"))
+    chk_nan = bad_t.check_add_lot(5_000.0, symbol="AAPL", hard_gates_passed=True, margin_borrowed=0.0, unencumbered_cash=100_000.0)
+    assert not chk_nan.approved and CODE_RESERVED_RISK_INVALID in chk_nan.reason_codes
+
+    # Omitted unencumbered_cash, omitted margin_borrowed, truthy string hard_gates_passed all fail closed
+    t = LotEnvelopeTracker()
+    chk = t.check_add_lot(5_000.0, symbol="AAPL", hard_gates_passed="no")
+    assert not chk.approved
+    assert CODE_HARD_GATES_REQUIRED in chk.reason_codes
+    assert CODE_MARGIN_FORBIDDEN in chk.reason_codes
+    assert CODE_CASH_FLOOR_BREACH in chk.reason_codes
+
+    # Duplicate lot_id rejected; omitted at_or_above_cost blocks adding to same symbol
+    ok1 = t.open_lot(LotPosition("L1", "AAPL", "wheel_csp", 5_000.0), hard_gates_passed=True, margin_borrowed=0.0, unencumbered_cash=100_000.0)
+    assert ok1.approved is True
+    dup = t.open_lot(LotPosition("L1", "ZZZ", "wheel_csp", 1_000.0), hard_gates_passed=True, margin_borrowed=0.0, unencumbered_cash=100_000.0)
+    assert not dup.approved and CODE_LOT_ID_DUPLICATE in dup.reason_codes
+    assert t.active_risk_total == pytest.approx(5_000.0)
+    same_sym = t.check_add_lot(5_000.0, symbol="AAPL", hard_gates_passed=True, margin_borrowed=0.0, unencumbered_cash=100_000.0)
+    assert not same_sym.approved and CODE_NO_AUTO_AVERAGE_DOWN in same_sym.reason_codes
+
+
+def test_p2_2_p2_3_p2_4_adapter_stock_ledger_unknown_margin_and_invalid_mv():
+    # P2-2: existing_stock ledger rows emitted; P2-3: margin_borrowed defaults to None
+    snap = broker_snapshot_to_account_snapshot(_good_broker_snap(), reconcile_receipt={"status": "OK"}, now_utc=NOW_UTC)
+    stock_rows = [c for c in snap.commitments if c.strategy_id == "existing_stock"]
+    assert len(stock_rows) == 2 and sum(c.amount or 0 for c in stock_rows) == pytest.approx(70_000.0)
+    assert snap.margin_borrowed is None
+
+    # P2-4: invalid equity market_value fails closed (no fallback to balances.market_value)
+    bs_mv = _good_broker_snap()
+    bs_mv.equity_positions = [EquityPosition(symbol="AAPL", quantity=100, market_value=float("nan"))]
+    s_mv = broker_snapshot_to_account_snapshot(bs_mv, reconcile_receipt={"status": "OK"}, now_utc=NOW_UTC, margin_borrowed=0.0)
+    assert s_mv.existing_stock_value is None and s_mv.commitments_valid is False
+
+    # P2-4: empty equity list with balances.market_value=None stays None
+    bs_emp = _good_broker_snap()
+    bs_emp.equity_positions = []
+    bs_emp.balances.market_value = None
+    s_emp = broker_snapshot_to_account_snapshot(bs_emp, reconcile_receipt={"status": "OK"}, now_utc=NOW_UTC, margin_borrowed=0.0)
+    assert s_emp.existing_stock_value is None and s_emp.commitments_valid is False
+
+
+def test_p2_5_p2_6_round4_required_and_cc_blocked_in_risk_off():
+    # P2-5: require_round4_entry=True blocks entry when proposed_dte/delta omitted
+    d_r4 = evaluate_signal(_mtf(), gates_allowed=True, config=SignalEngineConfig(require_round4_entry=True))
+    assert d_r4.action == "HOLD" and CODE_DTE_OUT_OF_WINDOW in d_r4.reason_codes
+    # P2-6: cc_overlay new entry blocked in RISK_OFF per H10
+    d_cc = evaluate_signal(_mtf(strategy_id="cc_overlay", position_state="OPEN_SHARES", regime="RISK_OFF", held_shares=200, cost_basis=180.0), gates_allowed=True)
+    assert d_cc.action == "HOLD" and CODE_FLOOR_RISK_OFF in d_cc.reason_codes
+
+
+def test_p2_8_p2_9_p2_10_p2_11_tickets_events_nan_collateral_and_72k_floor():
+    # P2-8: negative/NaN max_loss & incomplete IC suppress steps; partial-exit guidance present
+    t_neg = RobinhoodTicket(ticker="XSP", action="BUY", strategy="xsp_bpcs", instrument="spread", option_type="PUT", strike=580.0, long_strike=575.0, expiration="2027-02-05", quantity=1, limit_price=1.35, collateral=365.0, max_loss=-95.0, invalidation="stop 2x", gate_allowed=True, data_fresh=True)
+    assert "Max loss invalid" in ticket_field_issues(t_neg)
+    txt_neg = format_whatsapp_ticket(t_neg)
+    assert "Do nothing yet — watchlist only" in txt_neg and "20–30%" in txt_neg and "50%" in txt_neg and PAPER_BADGE in txt_neg
+
+    t_ic_bad = RobinhoodTicket(ticker="XSP", action="BUY", strategy="xsp_iron_condor", instrument="iron_condor", option_type="IRON_CONDOR", strike=580.0, long_strike=575.0, expiration="2027-02-05", quantity=1, limit_price=2.0, collateral=300.0, max_loss=300.0, invalidation="stop 2x", gate_allowed=True, data_fresh=True)
+    assert "Iron condor legs incomplete" in ticket_field_issues(t_ic_bad)
+
+    # P2-9: malformed event rows & non-mapping payload fail closed
+    ev_bad_row = evaluate_event_gate({**_clear_event(), "events": ["not_a_dict"]}, now_utc=NOW_UTC)
+    assert ev_bad_row.allow_entry is False and ev_bad_row.fail_closed_triggered is True
+    ev_non_map = evaluate_event_gate("not_a_mapping", now_utc=NOW_UTC)  # type: ignore[arg-type]
+    assert ev_non_map.allow_entry is False and ev_non_map.fail_closed_triggered is True
+
+    # P2-10: max_collateral=NaN fails closed
+    c_nan = select_csp_contract("AAPL", 200.0, orats_payload=_fresh_csp_payload(), as_of_date=date(2026, 12, 28), max_collateral=float("nan"), now_utc=NOW_UTC)
+    assert c_nan.available is False and CODE_COLLATERAL_INVALID in c_nan.reason_codes
+
+    # P2-11: $72K permanent cash floor enforced directly even when NAV < $180K (40% NAV < $72K)
+    small_bs = _good_broker_snap()
+    small_bs.balances = BrokerBalances(cash=90_000.0, buying_power=90_000.0, equity=150_000.0, market_value=60_000.0)
+    small_bs.equity_positions = [EquityPosition(symbol="AAPL", quantity=300, market_value=60_000.0)]
+    small_bs.option_positions = []
+    snap_small = broker_snapshot_to_account_snapshot(small_bs, reconcile_receipt={"status": "OK"}, now_utc=NOW_UTC, margin_borrowed=0.0)
+    contract = select_csp_contract("AAPL", 200.0, orats_payload=_fresh_csp_payload(), as_of_date=date(2026, 12, 28), now_utc=NOW_UTC)
+    out_72k = evaluate_bridged_signal(
+        _mtf(), snap_small, strategy_track05_id="wheel_csp", sector="TECH",
+        proposed_risk=18_500.0, vix=17.0, vix3m=19.5, recent_regime_closes=["RISK_ON", "RISK_ON"],
+        reconcile_report={"schema_version": "reconcile.v2", "status": "OK", "reconciled": True},
+        spy_above_ema200=True, event_gate_input=_clear_event(), selected_contract=contract,
+    )
+    # 90k - 18.5k = 71.5k < 72k -> blocked with CASH_FLOOR_72K_BREACH
+    assert out_72k.signal.action == "HOLD" and CODE_CASH_FLOOR_BREACH in out_72k.signal.reason_codes

@@ -90,6 +90,7 @@ class SignalEngineConfig:
     soft_warning_mode: bool = False
     use_calibrated_scoring: bool = False
     allow_quick_partial_band: bool = False
+    require_round4_entry: bool = False
 
 
 @dataclass(frozen=True)
@@ -141,6 +142,7 @@ class MtfSignalInput:
     # PR G: REN-6 calibration & CC/XSP fields
     vrp_ratio: Optional[float] = None
     held_shares: Optional[int] = None
+    existing_short_calls: Optional[int] = None
     cost_basis: Optional[float] = None
     proposed_strike: Optional[float] = None
     allow_quick_partial: bool = False
@@ -476,6 +478,7 @@ def evaluate_signal(
             inp,
             strategy_id="cc_overlay",
             held_shares=inp.held_shares,
+            existing_short_calls=inp.existing_short_calls,
             proposed_strike=inp.proposed_strike,
             cost_basis=inp.cost_basis,
         )
@@ -568,7 +571,7 @@ def evaluate_signal(
             entry_codes.append("ADD_PRECONDITION_UNKNOWN")
 
     # PR G: Round 4 entry window validation when contract DTE/delta is provided
-    if entry_action is not None and (inp.proposed_dte is not None or inp.proposed_delta is not None):
+    if entry_action is not None and (cfg.require_round4_entry or inp.proposed_dte is not None or inp.proposed_delta is not None):
         r4_entry = check_round4_entry(
             inp.strategy_id,
             dte=_dte(inp.proposed_dte),

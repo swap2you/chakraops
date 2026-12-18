@@ -13,6 +13,7 @@ snapshots, balances, or account numbers. Brokers stay hard read-only.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Any, List, Optional
 
@@ -51,21 +52,54 @@ class RobinhoodTicket:
     gate_mode: Optional[str] = None
     blocking_reasons: List[str] = field(default_factory=list)
     data_fresh: Optional[bool] = None
+    paper_only: bool = True  # PR F is PAPER / WATCHLIST; badge is always shown while True
+
+
+def _finite(value: Any) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    return out if math.isfinite(out) else None
 
 
 def _money(value: Optional[float]) -> str:
-    if value is None:
+    v = _finite(value)
+    if v is None or v < 0:
         return "N/A"
-    try:
-        return f"${float(value):,.2f}"
-    except (TypeError, ValueError):
+    return f"${v:,.2f}"
+
+
+def _qty_text(value: Any) -> str:
+    v = _finite(value)
+    if v is None or v <= 0 or v != int(v):
         return "N/A"
+    return str(int(v))
+
+
+def ticket_field_issues(t: RobinhoodTicket) -> List[str]:
+    """Return reasons the ticket cannot be acted on (fail-closed); empty list = fields OK."""
+    issues: List[str] = []
+    if not str(t.invalidation or "").strip():
+        issues.append("Invalidation missing")
+    q = _finite(t.quantity)
+    if t.quantity is not None and (q is None or q <= 0 or q != int(q)):
+        issues.append("Quantity invalid")
+    for name, val in (("Limit price", t.limit_price), ("Collateral", t.collateral), ("Strike", t.strike)):
+        if val is not None:
+            v = _finite(val)
+            if v is None or v < 0 or (name != "Collateral" and v == 0):
+                issues.append(f"{name} invalid")
+    return issues
 
 
 def _strike_text(t: RobinhoodTicket) -> str:
     if t.instrument == "shares":
         return "Shares (no strike)"
-    if t.strike is None:
+    sv = _finite(t.strike)
+    if sv is None or sv <= 0:
         return "N/A"
     base = f"${t.strike:,.2f} {(t.option_type or '').upper()}".strip()
     if t.long_strike is not None:
@@ -79,7 +113,7 @@ def robinhood_app_steps(t: RobinhoodTicket) -> List[str]:
     side = t.order_side or {"BUY": "Buy", "ADD": "Buy", "TRIM": "Sell", "SELL": "Sell"}.get(
         (t.action or "").upper(), "Review"
     )
-    qty = t.quantity if t.quantity is not None else "?"
+    qty = _qty_text(t.quantity)
     if t.instrument == "shares":
         return [
             f"Open Robinhood → search **{ticker}**",
@@ -104,8 +138,17 @@ def format_whatsapp_ticket(t: RobinhoodTicket) -> str:
     ticker = (t.ticker or "UNKNOWN").strip().upper()
     emoji = _ACTION_EMOJI[action]
 
-    gates_pass = t.gate_allowed is True and t.data_fresh is not False
-    live_badge_needed = (not gates_pass) or action not in _ENTRY_ACTIONS or (t.gate_mode or "").upper() != "LIVE_ELIGIBLE"
+    gates_pass = t.gate_allowed is True and t.data_fresh is True
+    field_issues = ticket_field_issues(t)
+    # Fail-closed: the PAPER badge is always shown while paper_only (default) — a caller-supplied
+    # LIVE_ELIGIBLE mode can never remove it. data_fresh must be explicitly True.
+    live_badge_needed = (
+        bool(t.paper_only)
+        or (not gates_pass)
+        or bool(field_issues)
+        or action not in _ENTRY_ACTIONS
+        or (t.gate_mode or "").upper() != "LIVE_ELIGIBLE"
+    )
 
     lines: List[str] = [GROUP_HEADER, "", f"**{emoji} {action} · {ticker}**", ""]
     if live_badge_needed:
@@ -134,12 +177,15 @@ def format_whatsapp_ticket(t: RobinhoodTicket) -> str:
     for reason in t.blocking_reasons[:6]:
         lines.append(f"- • {reason}")
 
-    lines += ["", "**🛑 Invalidation**", f"- {t.invalidation or 'Not specified → do not act'}"]
+    lines += ["", "**🛑 Invalidation**", f"- {t.invalidation.strip() if str(t.invalidation or '').strip() else 'Not specified → do not act'}"]
+    for issue in field_issues:
+        if issue != "Invalidation missing":
+            lines.append(f"- ⛔ {issue} → do not act")
     if t.why:
         lines += ["", "**💡 Why**", f"- {t.why}"]
 
     lines += ["", "**📱 Robinhood App Steps**"]
-    if action in {"HOLD", "BLOCKED"} or not gates_pass and action in _ENTRY_ACTIONS:
+    if action in {"HOLD", "BLOCKED"} or field_issues or (not gates_pass and action in _ENTRY_ACTIONS):
         lines.append("- Do nothing yet — watchlist only")
     else:
         lines += [f"- {s}" for s in robinhood_app_steps(t)]

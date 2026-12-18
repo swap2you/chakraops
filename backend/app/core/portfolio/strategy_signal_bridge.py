@@ -20,7 +20,8 @@ from __future__ import annotations
 import json
 import math
 from dataclasses import dataclass, field, replace
-from datetime import date
+from datetime import date, datetime
+from zoneinfo import ZoneInfo
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Tuple, Union
 
@@ -100,11 +101,17 @@ class BrokerAccountSnapshot:
     commitments: List[SnapshotCommitment] = field(default_factory=list)
     source: str = "runtime_snapshot"
     read_only: bool = True
+    commitments_valid: bool = True
+    snapshot_issues: List[str] = field(default_factory=list)
 
     @property
     def open_option_collateral(self) -> Optional[float]:
+        if not self.commitments_valid:
+            return None  # malformed ledger -> unknown, never 0.0
         total = 0.0
         for c in self.commitments:
+            if not str(c.strategy_id or "").strip():
+                return None  # unclassifiable row -> unknown
             if str(c.strategy_id or "").strip().lower() in {"existing_stock", "stock", "shares", "held_stock"}:
                 continue
             amt = _num(c.amount)
@@ -124,9 +131,12 @@ class BrokerAccountSnapshot:
 
     def safe_summary(self) -> Dict[str, Any]:
         """Privacy-safe summary: booleans/counts only, never dollar balances."""
+        as_of = _parse_date(self.as_of_date)
         return {
             "source": self.source,
-            "as_of_date": self.as_of_date.isoformat() if self.as_of_date else None,
+            "as_of_date": as_of.isoformat() if as_of else None,
+            "commitments_valid": bool(self.commitments_valid),
+            "snapshot_issues": list(self.snapshot_issues),
             "nav_known": _num(self.nav) is not None,
             "settled_cash_known": _num(self.settled_cash) is not None,
             "assignment_reserve_known": _num(self.short_put_assignment_reserve) is not None,
@@ -138,14 +148,38 @@ class BrokerAccountSnapshot:
         }
 
 
+_ET = ZoneInfo("America/New_York")
+CODE_SNAPSHOT_MALFORMED_COMMITMENTS = "SNAPSHOT_MALFORMED_COMMITMENTS"
+
+
 def _parse_date(value: Any) -> Optional[date]:
+    """Normalize to an America/New_York calendar date.
+
+    - ``datetime`` (aware) -> converted to ET before taking the date.
+    - naive ``datetime`` -> treated as ET wall-clock.
+    - ISO strings with a time component -> parsed fully and converted to ET.
+    - date-only strings -> that calendar date. Anything else -> None (fail-closed).
+    """
+    if isinstance(value, datetime):
+        if value.tzinfo is not None:
+            return value.astimezone(_ET).date()
+        return value.date()
     if isinstance(value, date):
         return value
     if isinstance(value, str):
+        raw = value.strip()
+        if len(raw) == 10:
+            try:
+                return date.fromisoformat(raw)
+            except ValueError:
+                return None
         try:
-            return date.fromisoformat(value.strip()[:10])
+            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
         except ValueError:
             return None
+        if dt.tzinfo is not None:
+            return dt.astimezone(_ET).date()
+        return dt.date()
     return None
 
 
@@ -160,20 +194,34 @@ def load_broker_snapshot(source: Union[Mapping[str, Any], str, Path, None]) -> O
     if not isinstance(data, Mapping):
         return None
     commitments: List[SnapshotCommitment] = []
-    raw_commitments = data.get("commitments") or []
-    if isinstance(raw_commitments, list):
-        for i, c in enumerate(raw_commitments):
-            if not isinstance(c, Mapping):
-                continue
-            commitments.append(
-                SnapshotCommitment(
-                    commitment_id=str(c.get("commitment_id") or f"c{i}"),
-                    strategy_id=str(c.get("strategy_id") or ""),
-                    symbol=str(c.get("symbol") or ""),
-                    sector=str(c.get("sector") or ""),
-                    amount=_num(c.get("amount")),
-                )
+    issues: List[str] = []
+    if "commitments" not in data:
+        issues.append("commitments key missing")
+        raw_commitments: Any = []
+    else:
+        raw_commitments = data.get("commitments")
+    if not isinstance(raw_commitments, list):
+        issues.append("commitments is not a list")
+        raw_commitments = []
+    for i, c in enumerate(raw_commitments):
+        if not isinstance(c, Mapping):
+            issues.append(f"commitment row {i} is not an object")
+            continue
+        strategy_id = str(c.get("strategy_id") or "").strip()
+        amount = _num(c.get("amount"))
+        if not strategy_id:
+            issues.append(f"commitment row {i} missing strategy_id")
+        if amount is None or amount < 0:
+            issues.append(f"commitment row {i} missing/invalid amount")
+        commitments.append(
+            SnapshotCommitment(
+                commitment_id=str(c.get("commitment_id") or f"c{i}"),
+                strategy_id=strategy_id,
+                symbol=str(c.get("symbol") or ""),
+                sector=str(c.get("sector") or ""),
+                amount=amount,
             )
+        )
     hr = data.get("holdings_reconciled")
     return BrokerAccountSnapshot(
         as_of_date=_parse_date(data.get("as_of_date")),
@@ -185,6 +233,8 @@ def load_broker_snapshot(source: Union[Mapping[str, Any], str, Path, None]) -> O
         margin_borrowed=_num(data.get("margin_borrowed")),
         commitments=commitments,
         source=str(data.get("source") or "runtime_snapshot"),
+        commitments_valid=not issues,
+        snapshot_issues=issues,
     )
 
 
@@ -202,7 +252,8 @@ def snapshot_to_capital_state(
     deployed / reserve-floor math deducts it exactly once.
     """
     commitments = [
-        CollateralCommitment(c.commitment_id, c.strategy_id, c.symbol, c.sector, c.amount) for c in snapshot.commitments
+        CollateralCommitment(c.commitment_id, c.strategy_id, c.symbol, c.sector, c.amount)
+        for c in (snapshot.commitments if snapshot.commitments_valid else [])
     ]
     reserve = _num(snapshot.short_put_assignment_reserve)
     if reserve is not None and reserve > 0:
@@ -268,9 +319,11 @@ def evaluate_bridged_signal(
     register_track05_top4()
     registry_id = reg.normalize_strategy_id(strategy_track05_id)
     snap = snapshot
+    snap_as_of = _parse_date(snap.as_of_date) if snap is not None else None
+    ledger_ok = snap is not None and bool(snap.commitments_valid)
 
     gate_input = RiskGateInput(
-        as_of_date=snap.as_of_date if snap else None,
+        as_of_date=snap_as_of,
         vix=vix,
         vix3m=vix3m,
         recent_regime_closes=recent_regime_closes,
@@ -280,7 +333,10 @@ def evaluate_bridged_signal(
         short_put_assignment_reserve=snap.short_put_assignment_reserve if snap else None,
         open_net_new_risk=(
             (snap.open_option_collateral + (snap.short_put_assignment_reserve or 0.0))
-            if snap and snap.open_option_collateral is not None and snap.short_put_assignment_reserve is not None
+            if snap
+            and ledger_ok
+            and snap.open_option_collateral is not None
+            and snap.short_put_assignment_reserve is not None
             else None
         ),
         proposed_risk=proposed_risk,
@@ -288,14 +344,14 @@ def evaluate_bridged_signal(
     gates = evaluate_risk_regime_gates(gate_input, gate_config)
 
     allocation: Optional[AllocationDecision] = None
-    if snap is not None:
+    if snap is not None and ledger_ok:
         state = snapshot_to_capital_state(
             snap,
             regime=signal_input.regime,
             vix_ratio=gates.vix_ratio,
             non_risk_off_closes=gates.non_risk_off_closes,
             after_pce_gate=(
-                snap.as_of_date >= (gate_config or RiskGateConfig()).pce_unlock_date if snap.as_of_date else None
+                snap_as_of >= (gate_config or RiskGateConfig()).pce_unlock_date if snap_as_of else None
             ),
         )
         allocation = allocate(
@@ -315,7 +371,9 @@ def evaluate_bridged_signal(
 
     allowed = gates.allowed and allocation is not None and allocation.approved
     codes = list(gates.blocking_codes)
-    if allocation is None:
+    if snap is not None and not ledger_ok:
+        codes.append(CODE_SNAPSHOT_MALFORMED_COMMITMENTS)
+    elif allocation is None:
         codes.append("SNAPSHOT_MISSING")
     elif not allocation.approved:
         codes.extend(c for c in allocation.reason_codes if c not in codes)

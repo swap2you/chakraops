@@ -663,8 +663,9 @@ def test_ticket_badge_always_present_unless_live_eligible():
     text = wf.format_whatsapp_ticket(_ticket(gate_allowed=True, gate_mode="WATCHLIST", blocking_reasons=[]))
     assert wf.PAPER_BADGE in text
     assert "Trade Options" in text
+    # Nori P2: a caller-supplied LIVE_ELIGIBLE mode can never remove the paper badge while paper_only.
     live = wf.format_whatsapp_ticket(_ticket(gate_allowed=True, gate_mode="LIVE_ELIGIBLE", blocking_reasons=[]))
-    assert wf.PAPER_BADGE not in live
+    assert wf.PAPER_BADGE in live
 
 
 def test_ticket_stale_data_forces_badge_and_unknown_action_blocked():

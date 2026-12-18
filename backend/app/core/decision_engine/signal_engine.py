@@ -71,7 +71,7 @@ class SignalEngineConfig:
     rsi_risk_alert: float = 35.0
     support_proximity_atr: float = 1.5
     max_data_age_seconds: float = 86_400.0
-    max_future_skew_seconds: float = 60.0
+    max_future_skew_seconds: float = 0.0  # any future-dated input fails closed
 
 
 @dataclass(frozen=True)
@@ -209,6 +209,8 @@ def _data_block_reasons(inp: MtfSignalInput, cfg: SignalEngineConfig) -> List[st
             codes.append("DATA_INVALID")
     if inp.rs_up is None:
         codes.append("DATA_MISSING")
+    if inp.dte is not None and _dte(inp.dte) is None:
+        codes.append("DATA_INVALID")
     regime = str(inp.regime or "").strip().upper()
     if regime not in KNOWN_REGIMES:
         codes.append("REGIME_UNKNOWN")
@@ -221,6 +223,24 @@ def _data_block_reasons(inp: MtfSignalInput, cfg: SignalEngineConfig) -> List[st
         if c not in seen:
             seen.append(c)
     return seen
+
+
+_COVERED_CALL_IDS = frozenset({"cc_overlay", "covered_call_overlay", "cc", "covered_call"})
+
+
+def _dte(value: Any) -> Optional[int]:
+    """Parse DTE as a non-negative integer; None if absent/invalid (never raises)."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw.isdigit():
+            return None
+        return int(raw)
+    n = _num(value)
+    if n is None or n < 0 or float(n) != int(n):
+        return None
+    return int(n)
 
 
 def compute_trend_flags(inp: MtfSignalInput) -> Dict[str, bool]:
@@ -336,7 +356,8 @@ def evaluate_signal(
         if state in {STATE_OPEN_SHORT_PUT, STATE_OPEN_SPREAD, STATE_OPEN_COVERED_CALL}:
             if inp.profit_target_hit is True:
                 trim_codes.append("PROFIT_TARGET_50PCT")
-            if inp.dte is not None and int(inp.dte) <= 21:
+            dte_val = _dte(inp.dte)
+            if dte_val is not None and dte_val <= 21:
                 trim_codes.append("MANAGE_21_DTE")
         if trim_codes:
             decision.action = ACTION_TRIM
@@ -348,7 +369,11 @@ def evaluate_signal(
     entry_action: Optional[str] = None
     entry_codes: List[str] = []
     ivr = _num(inp.iv_rank)
-    if state == STATE_FLAT:
+    strat = str(inp.strategy_id or "").strip().lower()
+    if state == STATE_FLAT and strat in _COVERED_CALL_IDS:
+        # Covered-call overlay needs verified held shares; never a FLAT CSP-style BUY.
+        entry_codes.append("CC_REQUIRES_HELD_SHARES")
+    elif state == STATE_FLAT:
         csp_gate = (
             regime != REGIME_RISK_OFF
             and flags["trend_ok"]
@@ -363,7 +388,9 @@ def evaluate_signal(
         if csp_gate:
             entry_action = ACTION_BUY
             support = _num(inp.support)
-            grade_a = support is not None and (close - support) <= cfg.support_proximity_atr * atr
+            grade_a = (
+                support is not None and 0 <= (close - support) <= cfg.support_proximity_atr * atr
+            )
             decision.grade = "A" if grade_a else "B"
             entry_codes.append("CSP_SETUP")
         elif ivr is None:

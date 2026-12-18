@@ -28,6 +28,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 from datetime import date, datetime
+from zoneinfo import ZoneInfo
 from typing import Any, Dict, List, Optional, Sequence
 
 MODE_PAPER = "PAPER"
@@ -149,16 +150,36 @@ def _num(value: Any, *, positive: bool = False) -> Optional[float]:
     return out
 
 
+_ET = ZoneInfo("America/New_York")
+
+
 def _as_date(value: Any) -> Optional[date]:
+    """Normalize an as-of value to an America/New_York calendar date (fail-closed -> None).
+
+    Aware datetimes and ISO timestamps with an offset/Z are converted to ET first, so
+    e.g. 2026-12-24T02:00Z (= Dec 23 21:00 ET) is still Dec 23. Naive datetimes are
+    treated as ET wall-clock. Date-only strings are that calendar date.
+    """
     if isinstance(value, datetime):
+        if value.tzinfo is not None:
+            return value.astimezone(_ET).date()
         return value.date()
     if isinstance(value, date):
         return value
     if isinstance(value, str):
+        raw = value.strip()
+        if len(raw) == 10:
+            try:
+                return date.fromisoformat(raw)
+            except ValueError:
+                return None
         try:
-            return date.fromisoformat(value.strip()[:10])
+            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
         except ValueError:
             return None
+        if dt.tzinfo is not None:
+            return dt.astimezone(_ET).date()
+        return dt.date()
     return None
 
 

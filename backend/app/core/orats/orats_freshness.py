@@ -34,6 +34,9 @@ CODE_MALFORMED = "ORATS_MALFORMED_PAYLOAD"
 CODE_TIMESTAMP_MISSING = "ORATS_TIMESTAMP_MISSING"
 CODE_STALE = "ORATS_STALE"
 CODE_FUTURE = "ORATS_TIMESTAMP_FUTURE"
+CODE_ROW_TIMESTAMP = "ORATS_ROW_TIMESTAMP_INVALID"
+CODE_TICKER_MISMATCH = "ORATS_TICKER_MISMATCH"
+CODE_QUOTE_INVALID = "ORATS_QUOTE_INVALID"
 
 # transport(url, params, timeout_sec) -> (status_code, body_bytes_or_str)
 Transport = Callable[[str, Dict[str, str], float], Tuple[int, Any]]
@@ -112,21 +115,56 @@ def _parse_ts(value: Any) -> Optional[datetime]:
     return dt.astimezone(timezone.utc)
 
 
+def _quote_num(value: Any) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return float("nan")
+    return out
+
+
+def _quote_issue(row: Dict[str, Any]) -> Optional[str]:
+    """Validate quote fields when present: bid/ask must be > 0 and ask >= bid; prices > 0."""
+    pairs = (("bid", "ask"), ("stockBid", "stockAsk"), ("bidPrice", "askPrice"))
+    for bk, ak in pairs:
+        if bk in row or ak in row:
+            bid = _quote_num(row.get(bk))
+            ask = _quote_num(row.get(ak))
+            if bid is None or ask is None:
+                return "ORATS quote bid/ask incomplete; fail-closed."
+            if not (math.isfinite(bid) and math.isfinite(ask)) or bid <= 0.0 or ask <= 0.0:
+                return "ORATS quote bid/ask zero, negative or invalid; fail-closed."
+            if bid > ask:
+                return "ORATS quote crossed (bid > ask); fail-closed."
+    for pk in ("stockPrice", "spotPrice"):
+        if pk in row:
+            px = _quote_num(row.get(pk))
+            if px is None or not math.isfinite(px) or px <= 0.0:
+                return "ORATS underlying price missing/zero/invalid; fail-closed."
+    return None
+
+
 def extract_payload_timestamp(payload: Any) -> Optional[datetime]:
-    """Newest ``updatedAt`` (fallback ``quoteDate``) across ORATS ``data`` rows."""
+    """Oldest ``updatedAt`` (fallback ``quoteDate``) across ORATS ``data`` rows.
+
+    Returns None if there are no rows or ANY row lacks a parseable timestamp.
+    """
     rows = payload.get("data") if isinstance(payload, dict) else payload
     if not isinstance(rows, list) or not rows:
         return None
     stamps: List[datetime] = []
     for row in rows:
         if not isinstance(row, dict):
-            continue
+            return None
         ts = _parse_ts(row.get("updatedAt"))
         if ts is None:
             ts = _parse_ts(row.get("quoteDate"))
-        if ts is not None:
-            stamps.append(ts)
-    return max(stamps) if stamps else None
+        if ts is None:
+            return None
+        stamps.append(ts)
+    return min(stamps) if stamps else None
 
 
 def check_orats_freshness(
@@ -138,7 +176,7 @@ def check_orats_freshness(
     now_utc: Optional[datetime] = None,
     transport: Optional[Transport] = None,
     url: str = ORATS_LIVE_SUMMARIES_URL,
-    max_future_skew_sec: float = 60.0,
+    max_future_skew_sec: float = 0.0,
 ) -> OratsFreshnessResult:
     """One-shot ORATS freshness/latency check. Fail-closed on any problem."""
     sym = str(ticker or "").strip().upper() or "SPY"
@@ -189,14 +227,38 @@ def check_orats_freshness(
     if not isinstance(rows, list) or not rows or not all(isinstance(r, dict) for r in rows):
         return fail(CODE_MALFORMED, "ORATS payload has no data rows; fail-closed.")
 
-    ts = extract_payload_timestamp(payload)
-    if ts is None:
-        return fail(CODE_TIMESTAMP_MISSING, "ORATS timestamp missing/invalid; fail-closed.")
+    if isinstance(payload, dict):
+        top_issue = _quote_issue(payload)
+        if top_issue:
+            fail(CODE_QUOTE_INVALID, top_issue)
+
+    # Strictest row wins: EVERY row must carry a valid timestamp; the OLDEST is used,
+    # so one fresh row can never mask a stale or unparseable row.
+    stamps: List[datetime] = []
+    row_problem = False
+    for row in rows:
+        ts_row = _parse_ts(row.get("updatedAt"))
+        if ts_row is None:
+            ts_row = _parse_ts(row.get("quoteDate"))
+        if ts_row is None:
+            row_problem = True
+        else:
+            stamps.append(ts_row)
+        row_ticker = row.get("ticker")
+        if row_ticker is not None and str(row_ticker).strip().upper() != sym:
+            fail(CODE_TICKER_MISMATCH, "ORATS row ticker does not match requested ticker; fail-closed.")
+        quote_issue = _quote_issue(row)
+        if quote_issue:
+            fail(CODE_QUOTE_INVALID, quote_issue)
+    if row_problem or not stamps:
+        return fail(CODE_ROW_TIMESTAMP if stamps else CODE_TIMESTAMP_MISSING,
+                    "ORATS timestamp missing/invalid on one or more rows; fail-closed.")
+    ts = min(stamps)
     res.data_timestamp_utc = ts.isoformat()
     now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
     age = (now - ts).total_seconds()
     res.age_seconds = round(age, 1)
-    if age < -max_future_skew_sec:
+    if age < -max(0.0, float(max_future_skew_sec)):
         fail(CODE_FUTURE, "ORATS timestamp is in the future; fail-closed.")
     elif age > max_age_sec:
         fail(CODE_STALE, f"ORATS data age {age:.0f}s > {max_age_sec:.0f}s; fail-closed.")

@@ -32,3 +32,9 @@ powershell -NoProfile -File .\chakra.ps1 test
 4. Restart with `.\chakra.ps1 stop` then `.\chakra.ps1 start`.
 
 Optional AI/TTS/Slack/broker OAuth keys are not required to boot the core app. Broker writes stay off; trading is manual.
+
+## Decision kits / flowcharts
+
+Operator checkoff diagrams for Stage-1/Stage-2 options, shares, scoring bands, and alerts:
+
+- [OPERATOR_DECISION_FLOWCHARTS.md](./OPERATOR_DECISION_FLOWCHARTS.md)
